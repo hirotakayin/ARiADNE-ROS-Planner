@@ -58,3 +58,15 @@ Needs:
 - Run record: `<run_dir>/<time>_<course>.json` (every decision: position, target, route length, fallback, policy
   probability, utility, plan time, explored, flown), and `<time>_<course>_map.npz` (final map, frontiers, dead
   frontiers, the cells counted for `explored`).
+
+## Pit comparison with HIRE 3D
+`src/scripts/pit_compare.py` flies HIRE 3D (autonomous_flight `dynamic_exploration.launch`, preset gain, from the
+3d-learning workspace) and the learned planner (`src/launch/ari3d_world.launch`) in the excavation pits
+(`excavation_slab`, `excavation1`) from the same spawn. Each run gets a fresh sim on its own masters
+(ROS 11431, Gazebo 11565). `src/scripts/pit_scorer.py` scores both the same way: lidar clouds cast into a 0.4 m grid
+against a ground-truth voxelization (`~/mission_runs/ari3d_pits/<pit>/truth.npz`), giving volume %, surface % and
+clearance per second in `score.csv`. Rows go to `<out>/results.csv`; rerunning with the same `--out` skips finished runs.
+
+    source ~/ws_3d/devel/setup.bash
+    rosrun rl_planner pit_compare.py --checkpoint ~/rl/ari3d_checkpoints/stage1d_release/checkpoint.pth \
+        --repeats 2 --out ~/mission_runs/pit_compare/<name>
