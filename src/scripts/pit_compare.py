@@ -133,7 +133,7 @@ def fly(a, pit, planner, rep, run_dir):
                           'spawn_x:=%g' % sx, 'spawn_y:=%g' % sy, 'spawn_z:=%g' % sz,
                           'map_origin:=' + lj(cfg['map_origin']), 'map_size:=' + lj(cfg['map_size']),
                           'start:=' + lj(cfg['start']), 'checkpoint:=' + a.checkpoint, 'run_dir:=' + run_dir,
-                          'max_seconds:=%g' % a.timeout, 'fallback:=false'], env, os.path.join(run_dir, 'planner.log'))
+                          'max_seconds:=%g' % a.timeout, 'fallback:=false'] + a.ari3d_arg, env, os.path.join(run_dir, 'planner.log'))
         alive = lambda: sim.poll() is None and plan.poll() is None
         if not wait_until(lambda: 'success: True' in run_cmd(env, ['rosservice', 'call', '/exploration/start']), 240,
                           alive, every=3):
@@ -180,6 +180,8 @@ def main():
     ap.add_argument('--checkpoint', default=os.path.join(HOME, 'rl/ari3d_checkpoints/stage1d_release/checkpoint.pth'))
     ap.add_argument('--timeout', type=float, default=1200, help='mission seconds (sim time) before it is sent home')
     ap.add_argument('--out', default=os.path.join(HOME, 'mission_runs/pit_compare/' + time.strftime('%Y%m%d_%H%M%S')))
+    ap.add_argument('--ari3d-arg', action='append', default=[], metavar='NAME:=VALUE',
+                    help='extra ari3d_world.launch argument, e.g. check_refresh:=true (repeatable)')
     a = ap.parse_args()
     a.checkpoint = os.path.abspath(os.path.expanduser(a.checkpoint))
     os.makedirs(a.out, exist_ok=True)

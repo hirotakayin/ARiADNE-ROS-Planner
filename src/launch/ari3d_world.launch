@@ -30,6 +30,11 @@
 	<arg name="python" default="$(env HOME)/.venvs/ariadne/bin/python"/>
 	<arg name="training_dir" default="$(env HOME)/rl/ari3d_deploy"/>
 	<arg name="voxel_world_src" default="$(env HOME)/ws_3d/src/CERLAB-UAV-Autonomy/voxel_world/src"/>
+	<!-- decision speed-ups (same result as training's full refresh and 360-node padding); check_refresh:=true also
+	     runs the full versions at every decision and records any difference (slower: for testing only) -->
+	<arg name="local_refresh" default="true"/>
+	<arg name="trim_padding" default="true"/>
+	<arg name="check_refresh" default="false"/>
 	<!-- pit_scorer.py next to the planner: truth npz, pit box, output CSV -->
 	<arg name="score" default="false"/>
 	<arg name="truth" default=""/>
@@ -70,6 +75,9 @@
 		<param name="run_dir" value="$(arg run_dir)"/>
 		<param name="training_dir" value="$(arg training_dir)"/>
 		<param name="voxel_world_src" value="$(arg voxel_world_src)"/>
+		<param name="local_refresh" value="$(arg local_refresh)"/>
+		<param name="trim_padding" value="$(arg trim_padding)"/>
+		<param name="check_refresh" value="$(arg check_refresh)"/>
 	</node>
 	<node pkg="rl_planner" type="ari3d_mission.py" name="ari3d_mission" output="screen">
 		<rosparam param="home" subst_value="true">[$(arg spawn_x), $(arg spawn_y), $(arg spawn_z)]</rosparam>

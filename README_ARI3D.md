@@ -44,6 +44,20 @@ Needs:
 - **Difference from training:** the lidar runs all the time, so the map also grows between stops. In training it
   only grows at stops.
 
+## Decision speed-ups and the way home
+- `local_refresh` (default true): cfree and frontiers are recomputed only in the box changed since the last decision
+  (every scan along the route, grown by the clearance), instead of the whole map.
+- `trim_padding` (default true): the graph is padded to n + 1 nodes instead of training's 360; the policy masks padded
+  nodes, so the output is the same.
+- `check_refresh` (default false, testing only): also runs the full refresh and the 360-padded network at every decision
+  and records `refresh_diff` (voxels that differ) and `pad_check` (same action, largest probability difference).
+  In the excavation pits: 33/33 decisions identical, median decision time 0.13 s -> 0.07-0.10 s.
+- `/ari3d/home` (Trigger): the shortest lattice route from the node the drone was last sent to, to the start node
+  (known free, with the planner's clearance). `ari3d_mission.py` flies it when exploration ends, on
+  `/exploration/return_home` or at the time limit, then lands; with no lattice route it retraces its flown path.
+  If the drone is held back from its setpoint for 8 s it backs off to the last route node and tries again (3 tries,
+  then it lands where it is).
+
 ## Outputs
 
 - `/ari3d/start`: latched PointStamped, the lattice node to take off to.

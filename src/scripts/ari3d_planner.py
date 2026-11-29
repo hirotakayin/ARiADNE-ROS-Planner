@@ -81,9 +81,10 @@ def quat_matrix(q):
 class Planner:
     def __init__(self):
         self.training_dir = setup_training_code()
-        global torch, P, Map3D, FREE3, OCC3, UNKNOWN3, Agent3D, PolicyNet, load_widened, traverse
+        global torch, P, AG, Map3D, FREE3, OCC3, UNKNOWN3, Agent3D, PolicyNet, load_widened, traverse
         import torch
         import parameter as P
+        import agent as AG
         from env3d import Map3D, FREE3, OCC3, UNKNOWN3
         from agent3d import Agent3D
         from model import PolicyNet, load_widened
@@ -94,6 +95,13 @@ class Planner:
         self.fallback = bool(rospy.get_param('~fallback', False))
         self.max_decisions = int(rospy.get_param('~max_decisions', 300))
         self.min_range = float(rospy.get_param('~min_range', 0.3))
+        # speed-ups with the same result as training's full refresh and 360-node padding (checked offline:
+        # identical cfree/frontier 313/313, same action 316/316); ~check_refresh also runs the full refresh at
+        # every decision and counts the voxels where the two differ (should stay 0)
+        self.local_refresh = bool(rospy.get_param('~local_refresh', True))
+        self.check_refresh = bool(rospy.get_param('~check_refresh', False))
+        self.trim_padding = bool(rospy.get_param('~trim_padding', True))
+        self.dirty = None  # [lo, hi] voxel box (x, y, z, inclusive) changed since the last refresh
         self.res = float(P.CELL_SIZE)
         self.range = float(P.SENSOR_RANGE)
         self.lock = threading.Lock()
@@ -164,6 +172,7 @@ class Planner:
         rospy.Subscriber(rospy.get_param('~odom_topic', '/CERLAB/quadcopter/odom'), Odometry, self.odom_cb,
                          queue_size=10)
         rospy.Service('/ari3d/next', Trigger, self.next_srv)
+        rospy.Service('/ari3d/home', Trigger, self.home_srv)
 
         s = PointStamped()
         s.header.frame_id = self.frame
@@ -219,12 +228,45 @@ class Planner:
         ray, x, y, z = traverse(s, ends, np.zeros(3), res, shape)
         if len(ray) == 0:
             return
+        self.mark_dirty(np.array([x.min(), y.min(), z.min()]), np.array([x.max(), y.max(), z.max()]))
         is_end = (x == ev[ray, 0]) & (y == ev[ray, 1]) & (z == ev[ray, 2])
         occ = is_end & hit[ray]
         f = ~occ
         cur = known[z[f], y[f], x[f]]
         known[z[f], y[f], x[f]] = np.where(cur == OCC3, OCC3, FREE3)
         known[z[occ], y[occ], x[occ]] = OCC3
+
+    def mark_dirty(self, lo, hi):
+        if self.dirty is None:
+            self.dirty = [lo.copy(), hi.copy()]
+        else:
+            np.minimum(self.dirty[0], lo, out=self.dirty[0])
+            np.maximum(self.dirty[1], hi, out=self.dirty[1])
+
+    def refresh_map(self):
+        """Map3D.refresh over the box holding every voxel changed since the last decision (all the scans along the
+        route, not only those at the stop), grown by CLEARANCE_3D for cfree; refresh() adds the frontier margin.
+        Frontier keys (frontier minus dead) are rebuilt over the whole map either way. Returns the number of voxels
+        where it differs from a full refresh (~check_refresh) or None."""
+        m = self.map
+        if not self.local_refresh or self.dirty is None:
+            m.refresh()
+            self.dirty = None
+            return None
+        lo, hi = self.dirty
+        self.dirty = None
+        c = max(1, P.CLEARANCE_3D)
+        centre = (lo + hi + 1) / 2.0 * self.res
+        radius = ((hi + 1 - lo) / 2.0 + c) * self.res
+        m.refresh(centre, radius)
+        if not self.check_refresh:
+            return None
+        cf, fr, keys = m.cfree.copy(), m.frontier.copy(), m.frontier_keys.copy()
+        m.refresh()
+        bad = int((cf != m.cfree).sum() + (fr != m.frontier).sum())
+        if bad or not np.array_equal(keys, m.frontier_keys):
+            rospy.logwarn('[ari3d] local refresh differs from full in %d voxels' % bad)
+        return bad
 
     # ------------------------------------------------------------------ decisions
     def next_srv(self, _):
@@ -240,19 +282,57 @@ class Planner:
             self.save('done')
         return TriggerResponse(True, json.dumps(out))
 
-    def decide(self):
-        tic = time.time()
-        if self.started is None:
-            self.started = time.time()
-        p = self.node.copy()
+    def home_srv(self, _):
+        """The way home over the lattice: the shortest route (known free, with the planner's clearance) from the node
+        the drone was last sent to, to the start node. Message = JSON {"ok", "route" (world metres, after that node),
+        "route_m", "reason"}; ok false when there is no lattice route (ari3d_mission then retraces its flown path)."""
+        try:
+            with self.lock:
+                out = self.home_route()
+        except Exception as e:
+            rospy.logerr('[ari3d] home route failed: %r' % (e,))
+            out = dict(ok=False, reason='home route failed: %r' % (e,))
+        rospy.loginfo('[ari3d] home: %s' % ('%.1f m, %d nodes' % (out['route_m'], len(out['route'])) if out['ok']
+                                            else out['reason']))
+        return TriggerResponse(True, json.dumps(out))
+
+    def home_route(self):
+        nm = self.agent.node_manager
+        if getattr(nm, 'lat', None) is None:
+            return dict(ok=False, reason='no lattice yet')
+        if nm.here != nm.lat.index_of(self.node):  # sent on before this: the graph from that node
+            self.prepare_node(self.node)
+            self.agent.update_planning_state(self.map, self.map.local_xy(self.node))
+        goal = nm.lat.index_of(self.map.start)
+        if not np.isfinite(nm.dist[goal]):
+            return dict(ok=False, reason='the start node is not reachable on the lattice')
+        path = [goal]
+        while path[-1] != nm.here:
+            path.append(int(nm.pred[path[-1]]))
+        route = [(nm.lat.pos[j] + self.origin).tolist() for j in path[::-1][1:]]
+        return dict(ok=True, route=route, route_m=round(float(nm.dist[goal]), 2), reason='')
+
+    def prepare_node(self, p):
+        """As at a stop in training: the drone's clearance box counts as free, then cfree and frontiers are
+        recomputed. Returns (refresh seconds, local refresh difference or None)."""
         known, res = self.map.map, self.res
         i = np.floor(p / res).astype(int)
         c = max(1, P.CLEARANCE_3D)
         box = tuple(slice(max(0, i[k] - c), i[k] + c + 1) for k in (2, 1, 0))
         sub = known[box]
         sub[sub == UNKNOWN3] = FREE3  # the drone's own clearance box (the band never sees straight down)
+        self.mark_dirty(np.maximum(0, i - c), np.minimum(self.map.shape_xyz - 1, i + c))
         self.map.robot_position = p.copy()
-        self.map.refresh()
+        t = time.time()
+        diff = self.refresh_map()
+        return time.time() - t, diff
+
+    def decide(self):
+        tic = time.time()
+        if self.started is None:
+            self.started = time.time()
+        p = self.node.copy()
+        t_refresh, refresh_diff = self.prepare_node(p)
         self.map.looked_from(p)
         ag = self.agent
         ag.update_planning_state(self.map, self.map.local_xy(p))
@@ -264,11 +344,23 @@ class Planner:
                 'decision limit %d' % self.max_decisions
             self.publish_columns()
             return {'done': True, 'reason': self.done_reason, 'explored': explored}
+        if self.trim_padding:  # the policy masks padded nodes, so padding to n + 1 instead of 360 gives the same output
+            AG.NODE_PADDING_SIZE = len(ag.node_coords) + 1
         obs = ag.get_observation()
         _, _, _, _, current_edge, _ = obs
         with torch.no_grad():
             logp = self.net(*obs)
         k = int(torch.argmax(logp, dim=1).item())
+        pad_check = None
+        if self.check_refresh and self.trim_padding:  # the same decision with training's padding
+            AG.NODE_PADDING_SIZE = P.NODE_PADDING_SIZE
+            with torch.no_grad():
+                logp360 = self.net(*ag.get_observation())
+            k360 = int(torch.argmax(logp360, dim=1).item())
+            pad_check = dict(same_action=k360 == k,
+                             max_prob_diff=float((logp360.exp() - logp.exp()).abs().max()))
+            if k360 != k:
+                rospy.logwarn('[ari3d] trimmed padding picked action %d, 360 padding %d' % (k, k360))
         used_fallback = False
         if self.fallback:
             k2 = fallback_action(ag, current_edge, k)
@@ -284,7 +376,12 @@ class Planner:
                    at=np.round(p + self.origin, 2).tolist(), target=np.round(target + self.origin, 2).tolist(),
                    route_m=round(float(length), 2), fallback=used_fallback, p=round(float(logp[0, k].exp()), 3),
                    utility=round(float(ag.utility.sum()), 2), columns_with_utility=int((ag.utility > 0).sum()),
-                   plan_time=round(plan_time, 3), explored=explored, flown=round(self.flown, 1))
+                   plan_time=round(plan_time, 3), refresh_time=round(t_refresh, 4), explored=explored,
+                   flown=round(self.flown, 1))
+        if refresh_diff is not None:
+            rec['refresh_diff'] = refresh_diff
+        if pad_check is not None:
+            rec['pad_check'] = pad_check
         self.decisions.append(rec)
         self.publish_route(route)
         self.publish_columns()
@@ -359,6 +456,7 @@ class Planner:
                             truth_cells=self.truth_idx if self.truth is not None else np.zeros((0, 3), int))
         json.dump(dict(name=self.name, why=why, done=self.done, reason=self.done_reason, checkpoint=self.checkpoint,
                        training_dir=self.training_dir, leftover_m=P.LEFTOVER_M, fallback=self.fallback,
+                       local_refresh=self.local_refresh, trim_padding=self.trim_padding,
                        explored=self.explored(), flown=round(self.flown, 1),
                        seconds=round(time.time() - self.started, 1) if self.started else None,
                        decisions=self.decisions), open(f, 'w'), indent=1)

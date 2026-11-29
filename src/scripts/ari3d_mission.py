@@ -2,7 +2,10 @@
 """Flies ari3d_planner.py's routes in the simulator: takes off to the planner's start node, then asks for the next route
 (/ari3d/next) each time it reaches the end of the last one, flies it through the lattice nodes at the mission speed
 (nose into the direction of travel, so the tilted Mid-360 looks ahead), and when the planner says exploration is done
-(or on /exploration/return_home, or after ~max_seconds) retraces the flown path home and lands where it started.
+(or on /exploration/return_home, or after ~max_seconds) flies home and lands where it started: it finishes the route it
+is on, then takes the planner's shortest lattice route to the start node (/ari3d/home), or, when there is none,
+retraces its flown path. A drone held back from its setpoint for STUCK_S (pressed against a wall at a corner) backs
+off to the last route node it passed and tries again; after STUCK_TRIES it lands where it is.
 
 Modelled on autonomous_flight's ariadne_mission.py (the 2D baseline): the same tracking-controller target, takeoff and
 land topics, /exploration/* services and state / event / plan topics (here under /ari3d_mission/), so the dashboard
@@ -28,6 +31,8 @@ LEASH = 1.0  # m, the setpoint waits while it is this far ahead of the drone
 ARRIVED = 0.35  # m from the last route node that counts as there (the planner then decides from that node)
 PLAN_RETRY = 1.0  # s between planner calls after a failed one
 PLAN_FAILURES = 5  # failed planner calls in a row that end the exploration
+STUCK_S = 8.0  # s with the setpoint waiting on the drone (LEASH) that count as stuck
+STUCK_TRIES = 3  # back-offs on one route before landing where it is
 
 
 def wrap(angle):
@@ -60,6 +65,11 @@ class Mission:
         self.answer = None
         self.failures = 0
         self.retry_at = rospy.Time(0)
+        self.home_pending = False
+        self.home_answer = None
+        self.last_vertex = None  # the last route node the setpoint passed
+        self.blocked_since = None
+        self.stuck_count = 0
 
         self.target_pub = rospy.Publisher('/autonomous_flight/target_state', Target, queue_size=10)
         self.takeoff_pub = rospy.Publisher(rospy.get_param('~takeoff_topic', '/CERLAB/quadcopter/takeoff'), Empty,
@@ -80,12 +90,14 @@ class Mission:
         rospy.Service('/exploration/pause', Trigger, self.no_pause_srv)
         rospy.Service('/exploration/resume', Trigger, self.no_pause_srv)
         self.next = rospy.ServiceProxy('/ari3d/next', Trigger)
+        self.home_srv = rospy.ServiceProxy('/ari3d/home', Trigger)
 
         self.set_state('IDLE')
         rospy.Timer(rospy.Duration(1.0 / RATE), self.tick)
 
     def set_state(self, state):
         self.state = state
+        self.blocked_since = None
         self.state_pub.publish(String(state))
 
     def event(self, text):
@@ -163,6 +175,7 @@ class Mission:
                 self.start_return('Planner failed %d times in a row' % self.failures)
             return
         self.failures = 0
+        self.stuck_count = 0
         if a.get('done'):
             self.start_return('Planner finished (%s)' % a.get('reason', ''))
             return
@@ -183,10 +196,32 @@ class Mission:
 
     # ------------------------------------------------------------------ flight
     def start_return(self, reason):
-        self.event(reason + ': retracing the flown path')
-        self.route = self.home_route()
-        self.setpoint = list(self.position)
+        """Finishes the route it is on (it ends at the node the planner routes home from) and asks for the way home."""
+        self.event(reason + ': returning home')
         self.set_state('RETURNING')
+        self.home_pending = True
+
+        def call():
+            try:
+                r = self.home_srv.call()
+                self.home_answer = json.loads(r.message)
+            except Exception as e:
+                self.home_answer = {'ok': False, 'reason': 'planner call failed: %r' % (e,)}
+        threading.Thread(target=call, daemon=True).start()
+
+    def take_home(self):
+        a, self.home_answer = self.home_answer, None
+        self.home_pending = False
+        if self.state != 'RETURNING':  # landing was asked for meanwhile
+            return
+        self.stuck_count = 0
+        if a.get('ok'):
+            self.route += [tuple(q) for q in a['route']] + [(self.home[0], self.home[1], self.fly_z)]
+            self.event('Home over the lattice: %.1f m, %d nodes' % (a['route_m'], len(a['route'])))
+        else:
+            self.route = self.home_route()
+            self.setpoint = list(self.position)
+            self.event('No lattice route home (%s): retracing the flown path' % a.get('reason', ''))
 
     def start_landing(self, reason):
         self.event(reason)
@@ -238,7 +273,10 @@ class Mission:
         if not self.route:
             return None
         if self.position is not None and dist(self.setpoint, self.position) > LEASH:
+            if self.blocked_since is None:
+                self.blocked_since = rospy.Time.now()
             return [0.0, 0.0, 0.0]
+        self.blocked_since = None
         left = speed * dt
         while self.route:
             d = dist(self.setpoint, self.route[0])
@@ -247,8 +285,27 @@ class Mission:
                 self.setpoint = [p + left * v for p, v in zip(self.setpoint, direction)]
                 return [speed * v for v in direction]
             self.setpoint = list(self.route.pop(0))
+            self.last_vertex = tuple(self.setpoint)
             left -= d
         return [0.0, 0.0, 0.0]
+
+    def check_stuck(self):
+        """Held back for STUCK_S: put the setpoint on the drone (stop pressing), go back to the last route node passed
+        (flown, so free) and on from where the setpoint was. After STUCK_TRIES on one route, land where it is."""
+        if self.blocked_since is None or (rospy.Time.now() - self.blocked_since).to_sec() < STUCK_S:
+            return
+        self.blocked_since = None
+        self.stuck_count += 1
+        if self.stuck_count > STUCK_TRIES:
+            self.setpoint = list(self.position)
+            self.start_landing('Stuck %d times on this route: landing where it is' % STUCK_TRIES)
+            return
+        back = [self.last_vertex] if self.last_vertex is not None else []
+        self.route = back + [tuple(self.setpoint)] + self.route
+        self.event('Stuck %.1f m from the setpoint at %s: backing off to %s (try %d of %d)' % (
+            dist(self.setpoint, self.position), tuple(round(v, 2) for v in self.position),
+            tuple(round(v, 2) for v in back[0]) if back else '-', self.stuck_count, STUCK_TRIES))
+        self.setpoint = list(self.position)
 
     def face(self):
         if self.route and math.hypot(self.route[0][0] - self.setpoint[0], self.route[0][1] - self.setpoint[1]) > FACE_TRAVEL:
@@ -287,13 +344,20 @@ class Mission:
             elif self.route:
                 self.face()
                 velocity = self.follow_route(self.speed, dt)
+                self.check_stuck()
             elif not self.pending and rospy.Time.now() >= self.retry_at and \
                     (self.goal is None or dist(self.position, self.goal) < ARRIVED):
                 self.ask()
         elif self.state == 'RETURNING':
-            self.face()
-            velocity = self.follow_route(self.speed, dt)
-            if not self.route:
+            if self.home_answer is not None:
+                self.take_home()
+            if self.state != 'RETURNING':
+                pass
+            elif self.route:
+                self.face()
+                velocity = self.follow_route(self.speed, dt)
+                self.check_stuck()
+            elif not self.home_pending:
                 self.start_landing('Over the takeoff spot: landing')
         elif self.state == 'LANDING':
             velocity = self.follow_route(0.3, dt)
