@@ -6,7 +6,7 @@ The learned 3D exploration planner from hirotakayin/large-scale-DRL-exploration 
 | File | What it is |
 |---|---|
 | `src/scripts/ari3d_planner.py` | Builds a voxel map from the lidar and runs the training code's `Map3D`, `NodeManager3D`, `Agent3D` and policy on it. Decides on request (`/ari3d/next`). |
-| `src/scripts/ari3d_mission.py` | Takes off to the planner's start node, flies each route, asks for the next one on arrival, flies home along the flown path and lands. |
+| `src/scripts/ari3d_mission.py` | Takes off to the planner's start node, flies each route, asks for the next one on arrival, flies home over the lattice (/ari3d/home; the flown path if there is no lattice route) and lands. |
 | `src/scripts/ari3d_course_world.py` | A course's Gazebo world with its room inlined (`<course>/world_inline.sdf`), and its spawn pose. |
 | `src/scripts/ari3d_course.sh` | Starts the launch file on one course with the spawn pose read from it. |
 | `src/launch/ari3d_course.launch` | Gazebo with the course, the drone (`quadcopter_lidar.urdf`), the tracking controller, planner and mission. |
