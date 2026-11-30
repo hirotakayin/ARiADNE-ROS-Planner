@@ -20,6 +20,8 @@ summary line on shutdown. Usage (any planner, same master):
   rosrun rl_planner pit_scorer.py _truth:=~/mission_runs/ari3d_pits/excavation_slab/truth.npz \
       _pit_min:='[0.2, 5.2, -9.8]' _pit_max:='[9.8, 34.8, 0.0]' _out:=run_score.csv
 """
+import math
+import json
 import csv
 import os
 import sys
@@ -109,6 +111,27 @@ class Scorer:
         rospy.Subscriber(rospy.get_param('~cloud_topic', '/cloud_registered_body'), PointCloud2, self.cloud_cb,
                          queue_size=2, buff_size=2 ** 24)
         rospy.Timer(rospy.Duration(float(rospy.get_param('~period', 1.0))), self.tick)
+        # track.csv (10 Hz pose, yaw, setpoint) and events.csv (routes, trajectories, mission state) beside score.csv,
+        # for splitting stops into waiting / deciding / turning
+        base = os.path.dirname(self.out)
+        self.tf_ = open(os.path.join(base, 'track.csv'), 'w', newline=''); self.tw = csv.writer(self.tf_)
+        self.tw.writerow(['t_s', 'stamp', 'x', 'y', 'z', 'yaw_deg', 'target_yaw_deg', 'target_speed', 'flown_m'])
+        self.ef = open(os.path.join(base, 'events.csv'), 'w', newline=''); self.ew = csv.writer(self.ef)
+        self.ew.writerow(['t_s', 'stamp', 'event', 'detail'])
+        self.track_dt = float(rospy.get_param('~track_period', 0.1))
+        self.track_last, self.target, self.state = -1.0, None, None
+        self.last_path = {}
+        from nav_msgs.msg import Path
+        from std_msgs.msg import String
+        try:
+            from tracking_controller.msg import Target
+            rospy.Subscriber('/autonomous_flight/target_state', Target, self.target_cb, queue_size=10)
+        except ImportError:
+            pass
+        rospy.Subscriber('/ari3d/route', Path, lambda m: self.path_event('route', m), queue_size=10)
+        rospy.Subscriber('/dynamicExploration/bspline_trajectory', Path, lambda m: self.path_event('bspline', m),
+                         queue_size=10)
+        rospy.Subscriber('/exploration/status', String, self.status_cb, queue_size=10)
         rospy.on_shutdown(self.finish)
         rospy.loginfo('[pit_scorer] %d pit cells, %d surface cells -> %s' % (self.vol_total, self.surf_total, self.out))
 
@@ -126,6 +149,54 @@ class Scorer:
             i = np.clip(np.floor((p - self.origin) / self.tres).astype(int), 0, self.tshape - 1)
             c = float(self.edt[i[2], i[1], i[0]]) - self.tres / 2
             self.clear_tick, self.clear_min = min(self.clear_tick, c), min(self.clear_min, c)
+        try:
+            self.track(msg)
+        except Exception as e:
+            rospy.logwarn_throttle(10, '[pit_scorer] track: %s' % e)
+
+    def rel(self):
+        return rospy.get_time() - self.t0 if self.t0 is not None else float('nan')
+
+    def event(self, name, detail):
+        self.ew.writerow(['%.2f' % self.rel(), '%.2f' % rospy.get_time(), name, detail])
+        self.ef.flush()
+
+    def target_cb(self, m):
+        v = m.velocity
+        self.target = (math.degrees(m.yaw), math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z))
+
+    def path_event(self, name, m):
+        try:
+            if not m.poses:
+                return self.event(name, 'empty')
+            a, b = m.poses[0].pose.position, m.poses[-1].pose.position
+            detail = '%d poses %.2f %.2f %.2f -> %.2f %.2f %.2f' % (len(m.poses), a.x, a.y, a.z, b.x, b.y, b.z)
+            if self.last_path.get(name) != detail:  # the B-spline topic repeats the current trajectory at ~30 Hz
+                self.last_path[name] = detail
+                self.event(name, detail)
+        except Exception as e:
+            rospy.logwarn_throttle(10, '[pit_scorer] %s event: %s' % (name, e))
+
+    def status_cb(self, m):
+        try:
+            st = json.loads(m.data).get('state')
+        except Exception:
+            return
+        if st != self.state:
+            self.state = st
+            self.event('state', st)
+
+    def track(self, msg):
+        t = msg.header.stamp.to_sec()
+        if t - self.track_last < self.track_dt:
+            return
+        self.track_last = t
+        q = msg.pose.pose.orientation
+        yaw = math.degrees(math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+        ty, ts = self.target if self.target else ('', '')
+        self.tw.writerow(['%.2f' % (t - self.t0), '%.2f' % t, '%.3f' % self.pos[0], '%.3f' % self.pos[1],
+                          '%.3f' % self.pos[2], '%.1f' % yaw, ty if ty == '' else '%.1f' % ty,
+                          ts if ts == '' else '%.2f' % ts, '%.2f' % self.flown])
 
     def cloud_cb(self, msg):
         try:
@@ -183,6 +254,7 @@ class Scorer:
     def finish(self):
         v, s = self.scores()
         self.f.flush()
+        self.tf_.flush(); self.ef.flush()
         print('[pit_scorer] final: flown %.1f m, volume %.2f %%, surface %.2f %%, closest obstacle %.2f m, %d clouds -> %s'
               % (self.flown, v, s, self.clear_min, self.clouds, self.out), flush=True)
 

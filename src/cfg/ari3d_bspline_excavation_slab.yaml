@@ -1,0 +1,7 @@
+# excavation_slab grid for the learned planner's map_manager map (rules: ari3d_bspline.yaml). Edges on multiples of 0.4 m
+# so the planner's box (x [-2, 12], y [0, 38], z [-10.4, 3.2]) is whole cells; x, y are centred on 0 (sizes multiples
+# of 0.8 m), z runs up from ground_height
+dynamic_map:
+  ground_height: -10.4
+  map_size: [24.0, 76.0, 14.0] # x [-12, 12], y [-38, 38], z [-10.4, 3.6]
+  local_map_size: [24, 76, 14]

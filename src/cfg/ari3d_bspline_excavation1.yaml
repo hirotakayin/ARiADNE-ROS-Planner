@@ -1,0 +1,6 @@
+# excavation1 grid for the learned planner's map_manager map (rules: ari3d_bspline.yaml). Planner box x [-2, 14],
+# y [0, 32], z [-16.4, 3.2]; see ari3d_bspline_excavation_slab.yaml for the alignment rule
+dynamic_map:
+  ground_height: -16.4
+  map_size: [28.0, 64.0, 20.0] # x [-14, 14], y [-32, 32], z [-16.4, 3.6]
+  local_map_size: [28, 64, 20]

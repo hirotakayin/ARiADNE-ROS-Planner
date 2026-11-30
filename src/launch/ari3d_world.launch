@@ -21,6 +21,8 @@
 	<arg name="leftover_m" default="20"/>
 	<arg name="fallback" default="false"/>
 	<arg name="max_decisions" default="300"/>
+	<!-- done when total utility + columns with utility are unchanged for this many decisions (0 = off, as training) -->
+	<arg name="stall_decisions" default="8"/>
 	<arg name="speed" default="1.0"/>
 	<arg name="max_seconds" default="1200"/>
 	<arg name="lidar_pitch_deg" default="23.5"/>
@@ -35,6 +37,25 @@
 	<arg name="local_refresh" default="true"/>
 	<arg name="trim_padding" default="true"/>
 	<arg name="check_refresh" default="false"/>
+	<!-- flight:=mission: ari3d_mission.py pulls the drone along the straight lattice legs (no map, never stops).
+	     flight:=bspline: HIRE's flight stack (autonomous_flight dynamic_exploration in its external-planner mode): each route
+	     is one B-spline through its nodes, checked against map_manager's map, stopping at the decision node; the same
+	     controller, limits, replan checks and return/land as HIRE 3D. Needs map:= (the pit, for cfg/ari3d_bspline_<map>.yaml
+	     and dynamic_exploration's pit configs) and sim:=false or a matching world.
+	     map_source:=service (bspline only): map_manager's 0.4 m map is the planner's map (one map per run); own: the planner
+	     casts the lidar into its own map as in training (two maps).
+	     clearance (voxels): the lattice's free configuration space. 1 as in training; with flight:=bspline 2, so every node
+	     keeps the ~0.8 m the B-spline planner needs from walls (HIRE's own nodes keep ~1 m). -->
+	<arg name="flight" default="mission"/>
+	<arg name="map" default=""/>
+	<!-- bspline only: true = fly the pit's entry waypoints (dynamic_exploration's, as HIRE 3D does) before the start
+	     node, and retrace them on the way home; give a start inside the pit, at the last entry waypoint -->
+	<arg name="external_entry" default="false"/>
+	<arg name="map_source" default="service"/>
+	<arg name="clearance" default="$(eval 2 if arg('flight') == 'bspline' else 1)"/>
+	<!-- node_resolution (m): the lattice spacing in x and y. The policy was trained at 4.0; upstream ARiADNE deploys its
+	     4 m-trained 2D policy at 2.0 (its parameter.py) -->
+	<arg name="node_resolution" default="4.0"/>
 	<!-- pit_scorer.py next to the planner: truth npz, pit box, output CSV -->
 	<arg name="score" default="false"/>
 	<arg name="truth" default=""/>
@@ -56,12 +77,26 @@
 		<arg name="gui" value="$(arg sim_gui)"/>
 	</include>
 
-	<!-- the controller, as in ari3d_course.launch -->
-	<remap from="/mavros/local_position/odom" to="/CERLAB/quadcopter/odom"/>
-	<remap from="/mavros/local_position/pose" to="/CERLAB/quadcopter/odom"/>
-	<remap from="/mavros/setpoint_raw/local" to="/CERLAB/quadcopter/cmd_acc"/>
-	<rosparam file="$(find tracking_controller)/cfg/controller_param.yaml" ns="controller"/>
-	<node pkg="tracking_controller" type="tracking_controller_node" name="tracking_controller_node" output="screen"/>
+	<!-- the controller, as in ari3d_course.launch (flight:=bspline: dynamic_exploration.launch starts its own) -->
+	<group if="$(eval arg('flight') == 'mission')">
+		<remap from="/mavros/local_position/odom" to="/CERLAB/quadcopter/odom"/>
+		<remap from="/mavros/local_position/pose" to="/CERLAB/quadcopter/odom"/>
+		<remap from="/mavros/setpoint_raw/local" to="/CERLAB/quadcopter/cmd_acc"/>
+		<rosparam file="$(find tracking_controller)/cfg/controller_param.yaml" ns="controller"/>
+		<node pkg="tracking_controller" type="tracking_controller_node" name="tracking_controller_node" output="screen"/>
+	</group>
+	<group if="$(eval arg('flight') == 'bspline')">
+		<param name="autonomous_flight/run_save_dir" value="$(arg run_dir)"/>
+		<include file="$(find autonomous_flight)/launch/dynamic_exploration.launch">
+			<arg name="map" value="$(arg map)"/>
+			<arg name="preset" value="gain"/>
+			<arg name="gui" value="false"/>
+			<arg name="overrides" value="$(find rl_planner)/cfg/ari3d_bspline_$(arg map).yaml"/>
+		</include>
+		<!-- after the include, so these win over its configs too; the per-pit file (overrides) only holds the map grid -->
+		<rosparam file="$(find rl_planner)/cfg/ari3d_bspline.yaml"/>
+		<param name="autonomous_flight/external_entry" value="$(arg external_entry)"/>
+	</group>
 
 	<node pkg="rl_planner" type="ari3d_planner.py" name="ari3d_planner" output="screen" launch-prefix="$(arg python)">
 		<param name="name" value="$(arg name)"/>
@@ -72,14 +107,18 @@
 		<param name="leftover_m" value="$(arg leftover_m)"/>
 		<param name="fallback" value="$(arg fallback)"/>
 		<param name="max_decisions" value="$(arg max_decisions)"/>
+		<param name="stall_decisions" value="$(arg stall_decisions)"/>
 		<param name="run_dir" value="$(arg run_dir)"/>
 		<param name="training_dir" value="$(arg training_dir)"/>
 		<param name="voxel_world_src" value="$(arg voxel_world_src)"/>
 		<param name="local_refresh" value="$(arg local_refresh)"/>
 		<param name="trim_padding" value="$(arg trim_padding)"/>
 		<param name="check_refresh" value="$(arg check_refresh)"/>
+		<param name="clearance" value="$(arg clearance)"/>
+		<param name="node_resolution" value="$(arg node_resolution)"/>
+		<param if="$(eval arg('flight') == 'bspline' and arg('map_source') == 'service')" name="map_service" value="/dynamic_map/get_occupancy_box"/>
 	</node>
-	<node pkg="rl_planner" type="ari3d_mission.py" name="ari3d_mission" output="screen">
+	<node if="$(eval arg('flight') == 'mission')" pkg="rl_planner" type="ari3d_mission.py" name="ari3d_mission" output="screen">
 		<rosparam param="home" subst_value="true">[$(arg spawn_x), $(arg spawn_y), $(arg spawn_z)]</rosparam>
 		<param name="speed" value="$(arg speed)"/>
 		<param name="max_seconds" value="$(arg max_seconds)"/>

@@ -10,6 +10,12 @@ on its own ROS and Gazebo masters, so a sim started by hand or by run_batch.py i
   source ~/ws_3d/devel/setup.bash
   rosrun rl_planner pit_compare.py --checkpoint ~/rl/ari3d_checkpoints/stage1d_release/checkpoint.pth
   rosrun rl_planner pit_compare.py --pits excavation_slab --planners ari3d --repeats 1 --out ~/mission_runs/pit_compare/smoke
+
+Planners: hire3d; ari3d (flown by ari3d_mission.py along straight lattice legs, its own map); ari3d_bs (the same policy
+flown by HIRE's flight stack, ari3d_world.launch flight:=bspline: one B-spline per route through its nodes, stopping at
+the decision node, on map_manager's 0.4 m map, which is also the planner's map). ari3d_bs is the fair comparison with
+hire3d: only the decision-maker differs. ari3d_bs_own: the same, but the policy reads its own training-rule map (cast
+from the lidar in the planner) instead of map_manager's: the outcome check for using one map.
 """
 import argparse
 import csv
@@ -33,6 +39,15 @@ PITS = {
     'excavation1': dict(spawn=[6.0, 2.0, 0.2], pit_min=[0.2, 5.2, -15.8], pit_max=[11.8, 28.8, 0.0],
                         map_origin=[-2.0, 0.0, -16.4], map_size=[16.0, 32.0, 19.6], start=[6.0, 2.0, 1.0]),
 }
+# the learned planners: ari3d_world.launch arguments (dynamicExploration flies the 'flight:=bspline' ones, as it does
+# HIRE 3D, and writes their run CSV on landing; ari3d_mission.py flies 'ari3d')
+ARI3D_ARGS = {'ari3d': [], 'ari3d_bs': ['flight:=bspline'], 'ari3d_bs_own': ['flight:=bspline', 'map_source:=own']}
+# B-spline flight keeps 2 voxels of clearance: a start node 1.0 m over the apron is too close to the ground's surface
+# voxel (it reaches 0.4 m up), so those runs start at 1.4 m (lattice heights 1.4, -0.2, -1.8, ...)
+BS_START_Z = 1.4
+# --entry hire: the learned planners fly HIRE 3D's entry waypoints too (dynamic_exploration's pit configs end at
+# (x, 8, -2)) and start at the lattice node there; -1.8 keeps the lattice heights of the 1.4 m start
+ENTRY_START = {'excavation_slab': [5.0, 8.0, -1.8], 'excavation1': [3.0, 8.0, -1.8]}
 ROS_PORT, GAZEBO_PORT = 11431, 11565
 FIELDS = ['run', 'pit', 'planner', 'repeat', 'status', 'wall_s', 't_s', 'flown_m', 'volume_pct', 'surface_pct',
           't90_s', 'm90', 't95_s', 'm95', 'checkpoint']
@@ -109,7 +124,7 @@ def fly(a, pit, planner, rep, run_dir):
                ROS_LOG_DIR=os.path.join(run_dir, 'roslogs'), PIT_COMPARE_RUN=marker)
     row = dict.fromkeys(FIELDS, '')
     row.update(run=os.path.basename(run_dir), pit=pit, planner=planner, repeat=rep,
-               checkpoint=a.checkpoint if planner == 'ari3d' else '')
+               checkpoint=a.checkpoint if planner in ARI3D_ARGS else '')
     sim = plan = scorer = None
     t0 = time.time()
     try:
@@ -132,15 +147,20 @@ def fly(a, pit, planner, rep, run_dir):
             plan = start(['roslaunch', 'rl_planner', 'ari3d_world.launch', 'sim:=false', 'name:=' + pit,
                           'spawn_x:=%g' % sx, 'spawn_y:=%g' % sy, 'spawn_z:=%g' % sz,
                           'map_origin:=' + lj(cfg['map_origin']), 'map_size:=' + lj(cfg['map_size']),
-                          'start:=' + lj(cfg['start']), 'checkpoint:=' + a.checkpoint, 'run_dir:=' + run_dir,
-                          'max_seconds:=%g' % a.timeout, 'fallback:=false'] + a.ari3d_arg, env, os.path.join(run_dir, 'planner.log'))
+                          'start:=' + lj(cfg['start'] if planner == 'ari3d' else ENTRY_START[pit] if a.entry == 'hire'
+                                         else cfg['start'][:2] + [BS_START_Z]),
+                          'checkpoint:=' + a.checkpoint, 'run_dir:=' + run_dir,
+                          'max_seconds:=%g' % a.timeout, 'fallback:=false'] +
+                         ARI3D_ARGS[planner] + ['map:=' + pit] +
+                         (['external_entry:=true'] if a.entry == 'hire' and planner != 'ari3d' else []) + a.ari3d_arg,
+                         env, os.path.join(run_dir, 'planner.log'))
         alive = lambda: sim.poll() is None and plan.poll() is None
         if not wait_until(lambda: 'success: True' in run_cmd(env, ['rosservice', 'call', '/exploration/start']), 240,
                           alive, every=3):
             row['status'] = 'start_failed'
             return row
         t0 = time.time()
-        if planner == 'hire3d':
+        if planner != 'ari3d':  # flown by dynamicExploration: it writes its run CSV on landing
             done = lambda: bool(glob.glob(os.path.join(run_dir, '*_run[0-9]*.csv')))
         else:
             done = lambda: 'LANDED' in run_cmd(env, ['rostopic', 'echo', '-n', '1', '/ari3d_mission/state'])
@@ -175,11 +195,14 @@ def fly(a, pit, planner, rep, run_dir):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--pits', nargs='+', default=['excavation_slab', 'excavation1'], choices=sorted(PITS))
-    ap.add_argument('--planners', nargs='+', default=['hire3d', 'ari3d'], choices=['hire3d', 'ari3d'])
+    ap.add_argument('--planners', nargs='+', default=['hire3d', 'ari3d'], choices=['hire3d'] + sorted(ARI3D_ARGS))
     ap.add_argument('--repeats', type=int, default=1)
     ap.add_argument('--checkpoint', default=os.path.join(HOME, 'rl/ari3d_checkpoints/stage1d_release/checkpoint.pth'))
     ap.add_argument('--timeout', type=float, default=1200, help='mission seconds (sim time) before it is sent home')
     ap.add_argument('--out', default=os.path.join(HOME, 'mission_runs/pit_compare/' + time.strftime('%Y%m%d_%H%M%S')))
+    ap.add_argument('--entry', choices=['start', 'hire'], default='start',
+                    help="learned B-spline planners: 'start' = fly to the start node on the rim (as in training); "
+                         "'hire' = fly HIRE 3D's entry waypoints into the pit first and start there (same as HIRE)")
     ap.add_argument('--ari3d-arg', action='append', default=[], metavar='NAME:=VALUE',
                     help='extra ari3d_world.launch argument, e.g. check_refresh:=true (repeatable)')
     a = ap.parse_args()
