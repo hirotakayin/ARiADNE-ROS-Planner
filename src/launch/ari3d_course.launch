@@ -21,6 +21,7 @@
 	<arg name="sim_gui" default="false"/>
 	<arg name="rviz" default="false"/>
 	<arg name="run_dir" default="$(env HOME)/mission_runs/ari3d_runs"/>
+	<arg name="map_cloud_topic" default="/dynamic_map/voxel_map"/> <!-- the planner's own map as a point cloud for Mission Control (it draws map_manager's topic); empty = off -->
 	<arg name="python" default="$(env HOME)/.venvs/ariadne/bin/python"/>
 	<arg name="training_dir" default="$(env HOME)/rl/ari3d_deploy"/>
 	<arg name="voxel_world_src" default="$(env HOME)/ws_3d/src/CERLAB-UAV-Autonomy/voxel_world/src"/>
@@ -55,6 +56,7 @@
 	<node pkg="tracking_controller" type="tracking_controller_node" name="tracking_controller_node" output="screen"/>
 
 	<node pkg="rl_planner" type="ari3d_planner.py" name="ari3d_planner" output="screen" launch-prefix="$(arg python)">
+		<param name="map_cloud_topic" value="$(arg map_cloud_topic)"/>
 		<param name="course" value="$(arg course)"/>
 		<param name="checkpoint" value="$(arg checkpoint)"/>
 		<param name="leftover_m" value="$(arg leftover_m)"/>

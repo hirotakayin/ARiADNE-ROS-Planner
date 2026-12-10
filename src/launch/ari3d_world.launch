@@ -47,12 +47,35 @@
 	     clearance (voxels): the lattice's free configuration space. 1 as in training; with flight:=bspline 2, so every node
 	     keeps the ~0.8 m the B-spline planner needs from walls (HIRE's own nodes keep ~1 m). -->
 	<arg name="flight" default="mission"/>
+	<!-- the planner's own map as a point cloud for Mission Control (it draws map_manager's topic); empty = off.
+	     Only where map_manager is not running: with flight:=bspline it publishes that topic itself -->
+	<arg name="map_cloud_topic" default="$(eval '/dynamic_map/voxel_map' if arg('flight') == 'mission' else '')"/>
 	<arg name="map" default=""/>
 	<!-- bspline only: true = fly the pit's entry waypoints (dynamic_exploration's, as HIRE 3D does) before the start
 	     node, and retrace them on the way home; give a start inside the pit, at the last entry waypoint -->
 	<arg name="external_entry" default="false"/>
+	<!-- bspline only: plan_ahead:=true asks /ari3d/next_ahead plan_ahead_distance m before a route's last node and flies
+	     on through it (no stop, no turn in place; the nose follows travel); off = stop, scan, decide, turn, go -->
+	<arg name="plan_ahead" default="false"/>
+	<arg name="plan_ahead_distance" default="2.0"/>
+	<!-- dead-frontier looks only for voxels the real tilted Mid-360 had in view near the node (with plan_ahead: no turns
+	     at nodes, so it looks down only ahead); false = training's every-heading band -->
+	<arg name="honest_looks" default="false"/>
+	<!-- band: training's utility (every-heading band); heading: only what the tilted lidar sees arriving face-first -->
+	<arg name="utility_model" default="band"/>
+	<!-- with plan_ahead: off | demand (stop and turn a full turn at a node when a lower node next to it waits on unknown
+	     voxels and no known obstacle) | demand_seen (same, only if part of that box was already seen as free air) -->
+	<arg name="turn_on_demand" default="off"/>
+	<!-- with plan_ahead: true = each answer is only the first lattice edge of the route; the next decision comes at that
+	     node, so the B-spline flies one short leg at a time (use with plan_ahead_distance about 1 m) -->
+	<arg name="one_hop" default="false"/>
+	<!-- debug: a folder; the planner saves its map and lattice state there at every decision (render_decisions.py) -->
+	<arg name="snapshot_dir" default=""/>
 	<arg name="map_source" default="service"/>
 	<arg name="clearance" default="$(eval 2 if arg('flight') == 'bspline' else 1)"/>
+	<!-- clearance_unknown (voxels, <= clearance): margin of the free configuration space from unknown voxels; the
+	     margin from occupied stays clearance. Default: same as clearance -->
+	<arg name="clearance_unknown" default="$(arg clearance)"/>
 	<!-- node_resolution (m): the lattice spacing in x and y. The policy was trained at 4.0; upstream ARiADNE deploys its
 	     4 m-trained 2D policy at 2.0 (its parameter.py) -->
 	<arg name="node_resolution" default="4.0"/>
@@ -96,9 +119,12 @@
 		<!-- after the include, so these win over its configs too; the per-pit file (overrides) only holds the map grid -->
 		<rosparam file="$(find rl_planner)/cfg/ari3d_bspline.yaml"/>
 		<param name="autonomous_flight/external_entry" value="$(arg external_entry)"/>
+		<param name="autonomous_flight/plan_ahead" value="$(arg plan_ahead)"/>
+		<param name="autonomous_flight/plan_ahead_distance" value="$(arg plan_ahead_distance)"/>
 	</group>
 
 	<node pkg="rl_planner" type="ari3d_planner.py" name="ari3d_planner" output="screen" launch-prefix="$(arg python)">
+		<param name="map_cloud_topic" value="$(arg map_cloud_topic)"/>
 		<param name="name" value="$(arg name)"/>
 		<rosparam param="map_origin" subst_value="true">$(arg map_origin)</rosparam>
 		<rosparam param="map_size" subst_value="true">$(arg map_size)</rosparam>
@@ -107,6 +133,11 @@
 		<param name="leftover_m" value="$(arg leftover_m)"/>
 		<param name="fallback" value="$(arg fallback)"/>
 		<param name="max_decisions" value="$(arg max_decisions)"/>
+		<param name="honest_looks" value="$(arg honest_looks)"/>
+		<param name="utility_model" value="$(arg utility_model)"/>
+		<param name="turn_on_demand" value="$(arg turn_on_demand)"/>
+		<param name="one_hop" value="$(arg one_hop)"/>
+		<param name="snapshot_dir" value="$(arg snapshot_dir)"/>
 		<param name="stall_decisions" value="$(arg stall_decisions)"/>
 		<param name="run_dir" value="$(arg run_dir)"/>
 		<param name="training_dir" value="$(arg training_dir)"/>
@@ -115,6 +146,7 @@
 		<param name="trim_padding" value="$(arg trim_padding)"/>
 		<param name="check_refresh" value="$(arg check_refresh)"/>
 		<param name="clearance" value="$(arg clearance)"/>
+		<param name="clearance_unknown" value="$(arg clearance_unknown)"/>
 		<param name="node_resolution" value="$(arg node_resolution)"/>
 		<param if="$(eval arg('flight') == 'bspline' and arg('map_source') == 'service')" name="map_service" value="/dynamic_map/get_occupancy_box"/>
 	</node>

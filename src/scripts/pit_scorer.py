@@ -112,11 +112,13 @@ class Scorer:
                          queue_size=2, buff_size=2 ** 24)
         rospy.Timer(rospy.Duration(float(rospy.get_param('~period', 1.0))), self.tick)
         # track.csv (10 Hz pose, yaw, setpoint) and events.csv (routes, trajectories, mission state) beside score.csv,
-        # for splitting stops into waiting / deciding / turning
-        base = os.path.dirname(self.out)
-        self.tf_ = open(os.path.join(base, 'track.csv'), 'w', newline=''); self.tw = csv.writer(self.tf_)
+        # for splitting stops into waiting / deciding / turning. Named after the score file, so runs sharing a folder
+        # keep their own: <dir>/score.csv -> track.csv, events.csv; <dir>/<stamp>_<pit>_score.csv -> <stamp>_<pit>_track.csv
+        stem = os.path.splitext(self.out)[0]
+        prefix = stem[:-len('score')] if stem.endswith('score') else stem + '_'
+        self.tf_ = open(prefix + 'track.csv', 'w', newline=''); self.tw = csv.writer(self.tf_)
         self.tw.writerow(['t_s', 'stamp', 'x', 'y', 'z', 'yaw_deg', 'target_yaw_deg', 'target_speed', 'flown_m'])
-        self.ef = open(os.path.join(base, 'events.csv'), 'w', newline=''); self.ew = csv.writer(self.ef)
+        self.ef = open(prefix + 'events.csv', 'w', newline=''); self.ew = csv.writer(self.ef)
         self.ew.writerow(['t_s', 'stamp', 'event', 'detail'])
         self.track_dt = float(rospy.get_param('~track_period', 0.1))
         self.track_last, self.target, self.state = -1.0, None, None

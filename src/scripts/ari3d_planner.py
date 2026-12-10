@@ -35,6 +35,7 @@ flown) and /ari3d/columns (Marker: columns with utility, green if they count). W
 ~run_dir/<time>_<name>.json when exploration ends and on shutdown.
 """
 import json
+from collections import deque
 import math
 import os
 import sys
@@ -46,6 +47,7 @@ import rospy
 import tf2_ros
 from geometry_msgs.msg import Point, PointStamped, PoseStamped
 from nav_msgs.msg import Odometry, Path
+from sensor_msgs import point_cloud2
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import ColorRGBA, String
 from std_srvs.srv import Trigger, TriggerResponse
@@ -73,6 +75,36 @@ def setup_training_code():
     return training
 
 
+def split_cfree(m, c_occ, c_unk):
+    """Wrap Map3D.refresh on the instance m so that cfree = known free, at least c_occ voxels from OCC and at least
+    c_unk voxels from UNKNOWN (outside the grid counts as unknown). Map3D itself uses one margin for both (anything
+    not known free). The training code is not changed; the box is the one Map3D.refresh recomputes."""
+    from scipy import ndimage
+    orig = m.refresh
+    st = np.ones((3, 3, 3), bool)
+
+    def refresh(centre=None, radius=None):
+        orig(centre, radius)
+        if centre is None:
+            lo, hi = np.zeros(3, int), m.shape_xyz.copy()
+        else:
+            lo = np.maximum(0, np.floor((centre - radius) / m.res).astype(int) - 2)
+            hi = np.minimum(m.shape_xyz, np.ceil((centre + radius) / m.res).astype(int) + 3)
+        g = max(1, c_occ, c_unk)
+        elo, ehi = np.maximum(0, lo - g), np.minimum(m.shape_xyz, hi + g)
+        sub = m.map[elo[2]:ehi[2], elo[1]:ehi[1], elo[0]:ehi[0]]
+        inner = tuple(slice(lo[k] - elo[k], hi[k] - elo[k]) for k in (2, 1, 0))
+        box = tuple(slice(lo[k], hi[k]) for k in (2, 1, 0))
+        occ, unk = sub == OCC3, sub == UNKNOWN3
+        if c_occ > 0:
+            occ = ndimage.binary_dilation(occ, structure=st, iterations=c_occ, border_value=0)
+        if c_unk > 0:
+            unk = ndimage.binary_dilation(unk, structure=st, iterations=c_unk, border_value=1)
+        m.cfree[box] = ((sub == FREE3) & ~occ & ~unk)[inner]
+    m.refresh = refresh
+    m.refresh()
+
+
 def cloud_xyz(msg):
     """(N, 3) float64 x y z of a PointCloud2 with float32 x, y, z fields."""
     off = {f.name: f.offset for f in msg.fields}
@@ -98,14 +130,49 @@ class Planner:
         import parameter as P
         import agent as AG
         from env3d import Map3D, FREE3, OCC3, UNKNOWN3
+        global segments_blocked
+        from env3d import segments_blocked
         from agent3d import Agent3D
         from model import PolicyNet, load_widened
         from voxel_world.fast import traverse
         torch.set_num_threads(int(rospy.get_param('~torch_threads', 2)))
+        # ~utility_model heading: a lattice node's utility counts only the frontiers the tilted Mid-360 sees from it at
+        # the heading it is reached with (face travel: the direction from the drone to the node), not training's
+        # every-heading band (test of 2026-11-30, ~/mission_runs/heading_tests). Recomputed for every reachable node.
+        # the tilted Mid-360: nose-down pitch and its field of view from the sensor's plane (pattern file: zenith
+        # 37.8-97.2 deg), for ~utility_model heading and ~honest_looks
+        self.lidar_pitch = math.radians(float(rospy.get_param('~lidar_pitch_deg', 23.5)))
+        self.lidar_fov = (float(rospy.get_param('~lidar_fov_down_deg', -7.2)), float(rospy.get_param('~lidar_fov_up_deg', 52.2)))
+        self.utility_model = rospy.get_param('~utility_model', 'band')
+        if self.utility_model == 'heading':
+            install_heading_utility(self.lidar_pitch, self.lidar_fov)
 
         self.frame = rospy.get_param('~frame', 'map')
         self.fallback = bool(rospy.get_param('~fallback', False))
         self.max_decisions = int(rospy.get_param('~max_decisions', 300))
+        # ~honest_looks: a dead-frontier look from a node counts only frontier voxels the real tilted Mid-360 had in its
+        # field of view from the drone's poses near that node (its headings there), not training's every-heading band.
+        # Needed when the drone does not turn at nodes (plan ahead, face travel): the lidar then looks down only ahead
+        self.honest_looks = bool(rospy.get_param('~honest_looks', False))
+        self.look_radius = float(rospy.get_param('~look_radius', 1.2))  # poses within this of the node count as from it
+        self.pose_hist = deque(maxlen=1200)  # (wall time, world position, yaw) at about 10 Hz, 2 min
+        # ~turn_on_demand (plan ahead): asked ahead, answer {"turn": true} instead of a route when a lattice node one
+        # level below the node being flown to (its column or a neighbour) is not valid while its clearance box holds
+        # unknown voxels and no known obstacle; the flight then stops there, turns a full turn, and asks /next.
+        # 'demand' = that rule (offline V10/V11); 'demand_seen' = also some of the box already seen as free air (not a
+        # box wholly below the floor); 'off'. 2026-11-30 heading tests, TRAINING_PLAN.md 3.3
+        self.turn_on_demand = str(rospy.get_param('~turn_on_demand', 'off'))
+        if self.turn_on_demand not in ('off', 'demand', 'demand_seen'):
+            raise ValueError('~turn_on_demand must be off, demand or demand_seen, not %r' % self.turn_on_demand)
+        # ~one_hop (plan ahead): answer only the first lattice edge of the route to the chosen column; the next decision
+        # is taken at that node (asked plan_ahead_distance before it), so the B-spline gets one short leg at a time
+        self.one_hop = bool(rospy.get_param('~one_hop', False))
+        # ~snapshot_dir (debug, for render_decisions.py): at every decision save the planner's map, every lattice node's
+        # state (valid / reachable / why not valid), the column utilities, the goal and hop, and the drone's pose
+        self.snapshot_dir = expand(rospy.get_param('~snapshot_dir', '')) if rospy.get_param('~snapshot_dir', '') else ''
+        if self.snapshot_dir:
+            os.makedirs(self.snapshot_dir, exist_ok=True)
+        self.turns = []  # on-demand turns asked: {"i" (decisions so far), "at", "lower": triggering lower nodes}
         self.stall_decisions = int(rospy.get_param('~stall_decisions', 0))
         self.stall_key, self.stall_count = None, 0
         self.min_range = float(rospy.get_param('~min_range', 0.3))
@@ -150,6 +217,17 @@ class Planner:
         known = np.zeros(shape_xyz[::-1], np.int8)
         start_node = (np.floor((start - origin) / self.res) + 0.5) * self.res  # grid metres, a voxel centre
         self.map = Map3D(known, self.res, start_node, name=self.name)
+        # ~clearance_unknown (voxels, <= ~clearance; default = ~clearance): a smaller margin from UNKNOWN than from OCC,
+        # so a node needs fewer voxels seen around it while keeping the B-spline's keep-out from walls (12-01, T5).
+        self.clearance_unknown = int(rospy.get_param('~clearance_unknown', P.CLEARANCE_3D))
+        if self.clearance_unknown > P.CLEARANCE_3D:
+            rospy.logwarn('[ari3d] clearance_unknown %d > clearance %d: using %d' % (
+                self.clearance_unknown, P.CLEARANCE_3D, P.CLEARANCE_3D))
+            self.clearance_unknown = P.CLEARANCE_3D
+        if self.clearance_unknown != P.CLEARANCE_3D:
+            split_cfree(self.map, P.CLEARANCE_3D, self.clearance_unknown)
+            rospy.loginfo('[ari3d] cfree: %d voxels from occupied, %d from unknown' % (
+                P.CLEARANCE_3D, self.clearance_unknown))
         self.forced_free = np.zeros(known.shape, bool)  # the drone's clearance boxes at its stops (training counts them free)
         self.node = start_node.copy()  # the lattice node the drone is at (or was last sent to), grid metres
         self.route_nodes = [start_node.copy()]  # the last route's nodes (grid metres), for re-anchoring after a dropped leg
@@ -200,6 +278,8 @@ class Planner:
         rospy.Subscriber(rospy.get_param('~odom_topic', '/CERLAB/quadcopter/odom'), Odometry, self.odom_cb,
                          queue_size=10)
         rospy.Service('/ari3d/next', Trigger, self.next_srv)
+        rospy.Service('/ari3d/next_ahead', Trigger, self.next_ahead_srv)
+        self.held_look = None  # node of the last ahead decision, its look counted at the next decision (look())
         rospy.Service('/ari3d/home', Trigger, self.home_srv)
 
         s = PointStamped()
@@ -208,6 +288,12 @@ class Planner:
         s.point.x, s.point.y, s.point.z = (start_node + origin).tolist()
         self.start_pub.publish(s)
         rospy.Timer(rospy.Duration(1.0), self.status_tick)
+        # ~map_cloud_topic: this node's map (occupied voxel centres, world metres) for viewers such as Mission Control,
+        # which draws map_manager's /dynamic_map/voxel_map; the launch files set it only when map_manager is not running
+        map_cloud_topic = rospy.get_param('~map_cloud_topic', '')
+        if map_cloud_topic:
+            self.map_cloud_pub = rospy.Publisher(map_cloud_topic, PointCloud2, queue_size=1, latch=True)
+            rospy.Timer(rospy.Duration(float(rospy.get_param('~map_cloud_period', 2.0))), self.map_cloud_tick)
         rospy.on_shutdown(lambda: self.save('shutdown'))
         rospy.loginfo('[ari3d] %s: grid %s at %.1f m, start node %s, checkpoint %s, LEFTOVER_M %s, fallback %s' % (
             self.name, shape_xyz.tolist(), self.res, np.round(start_node + origin, 2).tolist(), ckpt, P.LEFTOVER_M,
@@ -220,6 +306,10 @@ class Planner:
         if self.last_odom is not None and self.started is not None and not self.done:
             self.flown += float(np.linalg.norm(p - self.last_odom))
         self.last_odom = p
+        now = time.time()
+        if not self.pose_hist or now - self.pose_hist[-1][0] >= 0.1:
+            R = quat_matrix(msg.pose.pose.orientation)
+            self.pose_hist.append((now, p, math.atan2(R[1, 0], R[0, 0])))
 
     def count_cloud(self, _):
         self.arrivals += 1
@@ -301,22 +391,121 @@ class Planner:
         return bad
 
     # ------------------------------------------------------------------ decisions
-    def next_srv(self, _):
+    def next_srv(self, _, ahead=False):
         if self.done:
             return TriggerResponse(True, json.dumps({'done': True, 'reason': self.done_reason}))
         try:
-            self.wait_for_stop_scan()
+            if not ahead:
+                self.wait_for_stop_scan()
             with self.lock:
-                self.reanchor()
+                if not ahead:  # ahead: the drone is still on its way to the node, deciding there is intended
+                    self.reanchor()
                 if self.map_srv:
                     self.fetch_map()
-                out = self.decide()
+                lower = self.lower_blocked(self.node) if ahead and self.turn_on_demand != 'off' else []
+                if lower:
+                    self.turns.append(dict(i=len(self.decisions), at=np.round(self.node + self.origin, 2).tolist(),
+                                           lower=[np.round(q + self.origin, 2).tolist() for q in lower],
+                                           flown=round(self.flown, 1), t=round(time.time() - (self.started or time.time()), 1)))
+                    rospy.loginfo('[ari3d] turn on demand at %s: %d lower node(s) wait on unknown' % (
+                        np.round(self.node + self.origin, 2).tolist(), len(lower)))
+                    return TriggerResponse(True, json.dumps({'done': False, 'turn': True,
+                                                             'reason': '%d lower node(s) wait on unknown' % len(lower)}))
+                out = self.decide(ahead)
         except Exception as e:  # report it to the mission rather than dying silently
             rospy.logerr('[ari3d] decision failed: %r' % (e,))
             return TriggerResponse(False, json.dumps({'done': False, 'reason': 'decision failed: %r' % (e,)}))
         if out.get('done'):
             self.save('done')
         return TriggerResponse(True, json.dumps(out))
+
+    def look(self, p, ahead):
+        """Advance the dead-frontier count (Map3D.looked_from: 'after a scan from p'; DEAD_FRONTIER_VIEWS 2). Asked ahead
+        the drone has not scanned from p yet, so that look is held until the next decision, when the drone has flown
+        through p; a decision at a stop counts the held look, then its own (once per node)."""
+        held, self.held_look = self.held_look, None
+        if held is not None and (ahead or not np.allclose(held, p)):
+            self.looked_from(held)
+        if ahead:
+            self.held_look = p.copy()
+        else:
+            self.looked_from(p)
+
+    def looked_from(self, p):
+        if not self.honest_looks:
+            return self.map.looked_from(p)
+        self.honest_looked_from(p, self.poses_near(p))
+
+    def poses_near(self, p):
+        """(grid position, yaw) of the drone's recent poses within look_radius of node p (grid metres), one per 10 deg
+        of yaw; the nearest pose if none is that close."""
+        hist = list(self.pose_hist)
+        if not hist:
+            return []
+        pos = np.array([h[1] for h in hist]) - self.origin
+        d = np.linalg.norm(pos - p, axis=1)
+        idx = np.nonzero(d <= self.look_radius)[0]
+        if len(idx) == 0:
+            idx = [int(np.argmin(d))]
+        out, bins = [], set()
+        for i in idx:
+            b = int(round(math.degrees(hist[i][2]) / 10.0))
+            if b not in bins:
+                bins.add(b)
+                out.append((pos[i], hist[i][2]))
+        return out
+
+    def honest_looked_from(self, p, poses):
+        """Map3D.looked_from (env3d.py) with the real sensor: of the frontier voxels in sight from p (UTILITY_RANGE,
+        training's band, line of sight through known free), count a look only for those inside the tilted Mid-360's
+        field of view from at least one of `poses` (pitch nose-down, fov_down..fov_up from the sensor's plane)."""
+        m = self.map
+        fz, fy, fx = np.nonzero(m.frontier & ~m.dead)
+        if len(fz) == 0 or not poses:
+            return
+        pts = (np.stack([fx, fy, fz], 1) + 0.5) * m.res
+        v = pts - p
+        d = np.maximum(np.linalg.norm(v, axis=1), 1e-9)
+        el = np.degrees(np.arcsin(np.clip(v[:, 2] / d, -1, 1)))
+        cand = np.nonzero((d <= P.UTILITY_RANGE) & (el >= P.ELEVATION_BAND[0]) & (el <= P.ELEVATION_BAND[1]))[0]
+        if len(cand) == 0:
+            return
+        blocked = segments_blocked(np.broadcast_to(p, (len(cand), 3)), pts[cand], m.map == FREE3, m.res, skip_end=True)
+        seen = cand[~blocked]
+        covered = np.zeros(len(seen), bool)
+        for q, yaw in poses:
+            covered |= in_lidar_fov(pts[seen] - q, np.full(len(seen), yaw), self.lidar_pitch, self.lidar_fov)
+        seen = seen[covered]
+        z, y, x = fz[seen], fy[seen], fx[seen]
+        m.looks[z, y, x] += 1
+        m.dead[z, y, x] |= m.looks[z, y, x] >= P.DEAD_FRONTIER_VIEWS
+        m.frontier_keys, m.frontier_pts = m._downsample(m.frontier & ~m.dead)
+
+    def lower_blocked(self, p):
+        """Lattice positions one level below p (grid metres), in its column and the 8 around it, whose clearance box has
+        no known obstacle but unknown voxels (so not valid yet, and seeing it could open it). henv.lower_blocked."""
+        known, res = self.map.map, self.res
+        c = max(1, P.CLEARANCE_3D)
+        out = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                q = p + np.array([dx * P.NODE_RESOLUTION, dy * P.NODE_RESOLUTION, -P.Z_RESOLUTION])
+                i = np.floor(q / res).astype(int)
+                if np.any(i - c < 0) or np.any(i + c >= self.map.shape_xyz):
+                    continue
+                box = known[i[2] - c:i[2] + c + 1, i[1] - c:i[1] + c + 1, i[0] - c:i[0] + c + 1]
+                if (box == OCC3).any() or not (box == UNKNOWN3).any():
+                    continue
+                if self.turn_on_demand == 'demand_seen' and not (box == FREE3).any():
+                    continue
+                out.append(q)
+        return out
+
+    def next_ahead_srv(self, req):
+        """Plan ahead (dynamicExploration plan_ahead): the next route from the node the drone is flying to, asked
+        about plan_ahead_distance before it, so the flight goes on through the node. No scan at the stop: the map is
+        what the lidar has seen on the way (training decides after a scan at the node)."""
+        return self.next_srv(req, ahead=True)
 
     def home_srv(self, _):
         """The way home over the lattice: the shortest route (known free, with the planner's clearance) from the node
@@ -427,17 +616,18 @@ class Planner:
         self.forced_free[box] = True
         self.mark_dirty(np.maximum(0, i - c), np.minimum(self.map.shape_xyz - 1, i + c))
         self.map.robot_position = p.copy()
+        self.map.robot_yaw = self.pose_hist[-1][2] if self.pose_hist else 0.0
         t = time.time()
         diff = self.refresh_map()
         return time.time() - t, diff
 
-    def decide(self):
+    def decide(self, ahead=False):
         tic = time.time()
         if self.started is None:
             self.started = time.time()
         p = self.node.copy()
         t_refresh, refresh_diff = self.prepare_node(p)
-        self.map.looked_from(p)
+        self.look(p, ahead)
         p = self.valid_node(p)
         ag = self.agent
         ag.update_planning_state(self.map, self.map.local_xy(p))
@@ -457,6 +647,7 @@ class Planner:
             else:
                 self.done_reason = 'decision limit %d' % self.max_decisions
             self.publish_columns()
+            self.snapshot(p, ahead)
             return {'done': True, 'reason': self.done_reason, 'explored': explored}
         if self.trim_padding:  # the policy masks padded nodes, so padding to n + 1 instead of 360 gives the same output
             AG.NODE_PADDING_SIZE = len(ag.node_coords) + 1
@@ -484,16 +675,24 @@ class Planner:
         ag.fallback_hist.append(tuple(ag.node_coords[ag.current_index]))
         nxt = ag.node_coords[int(current_edge[0, k, 0].item())]
         target, length, path = nm.route_to(nxt)
+        goal = target
+        if self.one_hop and len(path) > 2:
+            path = path[:2]
+            target = nm.lat.pos[path[1]].copy()
+            length = float(np.linalg.norm(nm.lat.pos[path[1]] - nm.lat.pos[path[0]]))
         route = [(nm.lat.pos[j] + self.origin).tolist() for j in path[1:]]
         self.route_nodes = [p.copy()] + [nm.lat.pos[j].copy() for j in path[1:]]
         self.node = np.asarray(target, float).copy()
         plan_time = time.time() - tic
         rec = dict(i=len(self.decisions), t=round(time.time() - self.started, 2),
                    at=np.round(p + self.origin, 2).tolist(), target=np.round(target + self.origin, 2).tolist(),
+                   goal=np.round(goal + self.origin, 2).tolist(),
                    route_m=round(float(length), 2), fallback=used_fallback, p=round(float(logp[0, k].exp()), 3),
                    utility=round(float(ag.utility.sum()), 2), columns_with_utility=int((ag.utility > 0).sum()),
                    plan_time=round(plan_time, 3), refresh_time=round(t_refresh, 4), explored=explored,
-                   flown=round(self.flown, 1))
+                   flown=round(self.flown, 1), ahead=ahead,
+                   drone_to_node_m=None if self.last_odom is None else
+                   round(float(np.linalg.norm(self.last_odom - self.origin - p)), 2))
         if refresh_diff is not None:
             rec['refresh_diff'] = refresh_diff
         if pad_check is not None:
@@ -501,13 +700,44 @@ class Planner:
         if masked:
             rec['masked'] = masked
         self.decisions.append(rec)
+        self.snapshot(p, ahead, goal=goal, route=[self.route_nodes[0]] + self.route_nodes[1:])
         self.publish_route(route)
         self.publish_columns()
-        rospy.loginfo('[ari3d] decision %d: %s -> %s, route %.1f m%s, plan %.2f s, explored %s' % (
-            rec['i'], rec['at'], rec['target'], length, ' (fallback)' if used_fallback else '', plan_time,
+        rospy.loginfo('[ari3d] decision %d%s: %s -> %s, route %.1f m%s, plan %.2f s, explored %s' % (
+            rec['i'], ' (ahead, drone %.1f m from the node)' % rec['drone_to_node_m'] if ahead and
+            rec['drone_to_node_m'] is not None else '', rec['at'], rec['target'], length,
+            ' (fallback)' if used_fallback else '', plan_time,
             '-' if explored is None else '%.1f %%' % explored))
         return {'done': False, 'from': rec['at'], 'route': route, 'target': rec['target'], 'fallback': used_fallback,
                 'plan_time': plan_time, 'route_m': length}
+
+    def snapshot(self, p, ahead, goal=None, route=None):
+        """~snapshot_dir: one npz per decision (grid metres; origin saved). Node state: 0 not valid, box holds a known
+        obstacle; 1 not valid, box holds unknown voxels and no obstacle (could open once seen); 2 valid, not reachable;
+        3 valid and reachable. util = the node's frontier count (0 where not reachable); kept = the column's node."""
+        if not self.snapshot_dir:
+            return
+        try:
+            from scipy import ndimage
+            nm, m = self.agent.node_manager, self.map
+            lat = nm.lat
+            size = 2 * max(1, P.CLEARANCE_3D) + 1
+            occ = ndimage.maximum_filter(m.map == OCC3, size=size, mode='constant', cval=0)
+            unk = ndimage.maximum_filter(m.map == UNKNOWN3, size=size, mode='constant', cval=1)
+            vz, vy, vx = lat.vox[:, 2], lat.vox[:, 1], lat.vox[:, 0]
+            state = np.where(nm.valid, np.where(nm.reachable, 3, 2), np.where(occ[vz, vy, vx], 0, np.where(unk[vz, vy, vx], 1, 0)))
+            odom = self.last_odom - self.origin if self.last_odom is not None else p
+            yaw = self.pose_hist[-1][2] if self.pose_hist else 0.0
+            i = len(self.decisions)
+            np.savez_compressed(os.path.join(self.snapshot_dir, 'decision_%03d.npz' % i), i=i, sim_t=rospy.get_time(),
+                                origin=self.origin, res=m.res, map=m.map.astype(np.int8), node_pos=lat.pos.astype(np.float32),
+                                node_col=lat.col.astype(np.int32), state=state.astype(np.int8),
+                                util=nm.util.astype(np.int32), kept=nm.kept.astype(np.int32), here=p, odom=odom, yaw=yaw,
+                                ahead=ahead, goal=goal if goal is not None else np.full(3, np.nan),
+                                route=np.array(route if route is not None else [p], float),
+                                frontier=np.asarray(m.frontier_pts, np.float32), done=self.done)
+        except Exception as e:  # debug output only: never stop the run for it
+            rospy.logwarn('[ari3d] snapshot failed: %r' % (e,))
 
     def valid_node(self, p):
         """The node to decide from: p if it is in free configuration space, else the nearest lattice node that is (the
@@ -586,6 +816,13 @@ class Planner:
             m.colors.append(ColorRGBA(0.1, 0.7, 0.3, 1.0) if d.utility > 0 else ColorRGBA(0.6, 0.6, 0.6, 0.6))
         self.cols_pub.publish(m)
 
+    def map_cloud_tick(self, _):
+        with self.lock:
+            z, y, x = np.nonzero(self.map.map == OCC3)
+        pts = np.stack([x, y, z], 1) * self.res + self.res / 2 + self.origin
+        h = rospy.Header(frame_id=self.frame, stamp=rospy.Time.now())
+        self.map_cloud_pub.publish(point_cloud2.create_cloud_xyz32(h, pts.astype(np.float32)))
+
     def status_tick(self, _):
         last = self.decisions[-1] if self.decisions else {}
         self.status_pub.publish(String(json.dumps(dict(
@@ -609,13 +846,57 @@ class Planner:
                             truth_cells=self.truth_idx if self.truth is not None else np.zeros((0, 3), int))
         json.dump(dict(name=self.name, why=why, done=self.done, reason=self.done_reason, checkpoint=self.checkpoint,
                        training_dir=self.training_dir, leftover_m=P.LEFTOVER_M, fallback=self.fallback,
-                       stall_decisions=self.stall_decisions,
+                       stall_decisions=self.stall_decisions, turn_on_demand=self.turn_on_demand, one_hop=self.one_hop, turns=self.turns,
                        local_refresh=self.local_refresh, trim_padding=self.trim_padding,
-                       map_service=self.map_srv or None, clearance=P.CLEARANCE_3D, node_resolution=P.NODE_RESOLUTION,
+                       map_service=self.map_srv or None, clearance=P.CLEARANCE_3D, clearance_unknown=self.clearance_unknown, node_resolution=P.NODE_RESOLUTION,
                        explored=self.explored(), flown=round(self.flown, 1),
                        seconds=round(time.time() - self.started, 1) if self.started else None,
                        decisions=self.decisions), open(f, 'w'), indent=1)
         rospy.loginfo('[ari3d] run record: %s' % f)
+
+
+def in_lidar_fov(v, yaw, pitch, fov):
+    """Which vectors v (n, 3) lie in the tilted lidar's field of view: elevation from the sensor's plane (its up axis
+    pitched forward by `pitch` rad toward heading yaw, one per row) between fov[0] and fov[1] deg."""
+    d = np.maximum(np.linalg.norm(v, axis=1), 1e-9)
+    ups = np.stack([math.sin(pitch) * np.cos(yaw), math.sin(pitch) * np.sin(yaw), np.full(len(yaw), math.cos(pitch))], 1)
+    es = np.degrees(np.arcsin(np.clip(np.einsum('ij,ij->i', v, ups) / d, -1, 1)))
+    return (es >= fov[0]) & (es <= fov[1])
+
+
+def install_heading_utility(pitch, fov):
+    """Replace node_manager3d.utility by the heading-aware one and make update_graph recompute every reachable node."""
+    import node_manager3d as NM
+    from scipy.spatial import cKDTree
+
+    def heading_utility(lat, nodes, map_info, util_range=P.UTILITY_RANGE):
+        out = np.zeros(len(nodes), np.int64)
+        pts = map_info.frontier_pts
+        if len(pts) == 0 or len(nodes) == 0:
+            return out
+        Pn = lat.pos[nodes]
+        lists = cKDTree(pts).query_ball_point(Pn, util_range)
+        counts = np.array([len(l) for l in lists])
+        if counts.sum() == 0:
+            return out
+        ni = np.repeat(np.arange(len(nodes)), counts)
+        fi = np.concatenate([np.asarray(l, np.int64) for l in lists if len(l)])
+        dxy = Pn[:, :2] - map_info.robot_position[None, :2]
+        yaw = np.where(np.linalg.norm(dxy, axis=1) >= 0.3, np.arctan2(dxy[:, 1], dxy[:, 0]),
+                       getattr(map_info, 'robot_yaw', 0.0))
+        ok = in_lidar_fov(pts[fi] - Pn[ni], yaw[ni], pitch, fov)
+        ni, fi = ni[ok], fi[ok]
+        blocked = segments_blocked(Pn[ni], pts[fi], map_info.map == FREE3, lat.res, skip_end=True)
+        return np.bincount(ni[~blocked], minlength=len(nodes))
+
+    NM.utility = heading_utility
+    orig = NM.NodeManager3D.update_graph
+
+    def update_graph(self, map_info):
+        if self.lat is not None:
+            self.was_reachable[:] = False  # every reachable node: its arrival heading changed with the drone
+        return orig(self, map_info)
+    NM.NodeManager3D.update_graph = update_graph
 
 
 def fallback_action(agent, current_edge, k):

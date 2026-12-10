@@ -9,7 +9,7 @@ on its own ROS and Gazebo masters, so a sim started by hand or by run_batch.py i
 
   source ~/ws_3d/devel/setup.bash
   rosrun rl_planner pit_compare.py --checkpoint ~/rl/ari3d_checkpoints/stage1d_release/checkpoint.pth
-  rosrun rl_planner pit_compare.py --pits excavation_slab --planners ari3d --repeats 1 --out ~/mission_runs/pit_compare/smoke
+  rosrun rl_planner pit_compare.py --pits excavation_slab --planners ari3d --repeats 1 --out ~/mission_runs/ari3d_gplanner/ari3d_vs_hire_pit_compare/smoke
 
 Planners: hire3d; ari3d (flown by ari3d_mission.py along straight lattice legs, its own map); ari3d_bs (the same policy
 flown by HIRE's flight stack, ari3d_world.launch flight:=bspline: one B-spline per route through its nodes, stopping at
@@ -30,7 +30,9 @@ import time
 HOME = os.path.expanduser('~')
 PY = os.path.join(HOME, '.venvs/ariadne/bin/python')
 HERE = os.path.dirname(os.path.abspath(__file__))
-TRUTH = os.path.join(HOME, 'mission_runs/ari3d_pits')
+TRUTH = next((d for d in (os.path.join(HOME, 'mission_runs/ari3d_gplanner/ari3d_pits'),
+                          os.path.join(HOME, 'mission_runs/ari3d_pits')) if os.path.isdir(d)),
+             os.path.join(HOME, 'mission_runs/ari3d_gplanner/ari3d_pits'))
 # spawn = start_<pit>.launch's; pit box = HIRE's progress_region (cfg/dynamic_exploration); map box = the learned planner's
 # Map3D box (pit plus the start apron, multiples of 0.4 m); start = the lattice node the learned planner takes off to
 PITS = {
@@ -199,7 +201,7 @@ def main():
     ap.add_argument('--repeats', type=int, default=1)
     ap.add_argument('--checkpoint', default=os.path.join(HOME, 'rl/ari3d_checkpoints/stage1d_release/checkpoint.pth'))
     ap.add_argument('--timeout', type=float, default=1200, help='mission seconds (sim time) before it is sent home')
-    ap.add_argument('--out', default=os.path.join(HOME, 'mission_runs/pit_compare/' + time.strftime('%Y%m%d_%H%M%S')))
+    ap.add_argument('--out', default=os.path.join(HOME, 'mission_runs/ari3d_gplanner/ari3d_vs_hire_pit_compare/' + time.strftime('%Y%m%d_%H%M%S')))
     ap.add_argument('--entry', choices=['start', 'hire'], default='start',
                     help="learned B-spline planners: 'start' = fly to the start node on the rim (as in training); "
                          "'hire' = fly HIRE 3D's entry waypoints into the pit first and start there (same as HIRE)")
