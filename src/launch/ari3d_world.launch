@@ -71,6 +71,12 @@
 	<arg name="one_hop" default="false"/>
 	<!-- debug: a folder; the planner saves its map and lattice state there at every decision (render_decisions.py) -->
 	<arg name="snapshot_dir" default=""/>
+	<!-- bspline only: which dynamic-obstacle detector the flight uses. fake: Gazebo's model states (as every run before;
+	     nothing moves in the pits, so no obstacles). onboard: onboard_detector's depth-camera detector inside map_manager,
+	     as on the real drone: its dynamic boxes go to the B-spline (replans, dynamic-collision checks) and are cleared from
+	     the shared map. Its ground filter (points below ground_height are dropped) is set per pit in
+	     cfg/ari3d_bspline_<map>.yaml; the 0.1 m default would hide everything below the rim -->
+	<arg name="detector" default="fake"/>
 	<arg name="map_source" default="service"/>
 	<arg name="clearance" default="$(eval 2 if arg('flight') == 'bspline' else 1)"/>
 	<!-- clearance_unknown (voxels, <= clearance): margin of the free configuration space from unknown voxels; the
@@ -121,6 +127,7 @@
 		<param name="autonomous_flight/external_entry" value="$(arg external_entry)"/>
 		<param name="autonomous_flight/plan_ahead" value="$(arg plan_ahead)"/>
 		<param name="autonomous_flight/plan_ahead_distance" value="$(arg plan_ahead_distance)"/>
+		<param name="autonomous_flight/use_fake_detector" value="$(eval arg('detector') == 'fake')"/>
 	</group>
 
 	<node pkg="rl_planner" type="ari3d_planner.py" name="ari3d_planner" output="screen" launch-prefix="$(arg python)">

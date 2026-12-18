@@ -5,3 +5,7 @@ dynamic_map:
   ground_height: -10.4
   map_size: [24.0, 76.0, 14.0] # x [-12, 12], y [-38, 38], z [-10.4, 3.6]
   local_map_size: [24, 76, 14]
+# detector:=onboard only: the depth detector drops points below ground_height (default 0.1, the rim). Here 0.1 m above the
+# pit floor (z -10.0, the floor box top); sloped floor parts above it stay in
+onboard_detector:
+  ground_height: -9.9

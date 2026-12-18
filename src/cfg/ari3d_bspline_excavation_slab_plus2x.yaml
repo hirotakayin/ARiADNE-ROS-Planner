@@ -1,0 +1,11 @@
+# excavation_slab_plus2x grid for the learned planner's map_manager map (rules: ari3d_bspline.yaml). Edges on multiples
+# of 0.4 m so the planner's box (x [-22, 52.4], y [0, 68], z [-10.4, 3.2]; the '+' with its corridors) is whole cells;
+# x, y are centred on 0 (sizes multiples of 0.8 m), z runs up from ground_height
+dynamic_map:
+  ground_height: -10.4
+  map_size: [105.6, 136.0, 14.0] # x [-52.8, 52.8], y [-68, 68], z [-10.4, 3.6]
+  local_map_size: [105.6, 136, 14]
+# detector:=onboard only: the depth detector drops points below ground_height. Here 0.1 m above the pit floor (z -10.0);
+# the people walk on story 2 (z -6.2), above it
+onboard_detector:
+  ground_height: -9.9
