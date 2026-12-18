@@ -515,9 +515,9 @@ class Planner:
         "route_m", "reason"}; ok false when there is no lattice route (ari3d_mission then retraces its flown path)."""
         try:
             with self.lock:
-                self.reanchor()
                 if self.map_srv:
                     self.fetch_map()
+                self.home_anchor()
                 out = self.home_route()
         except Exception as e:
             rospy.logerr('[ari3d] home route failed: %r' % (e,))
@@ -558,6 +558,31 @@ class Planner:
         start, end = self.arrivals, time.time() + timeout
         while self.arrivals < start + clouds and time.time() < end and not rospy.is_shutdown():
             time.sleep(0.05)
+
+    def home_anchor(self):
+        """The route home starts where the drone is: a home leg the flight dropped leaves it part way along the last
+        home route, which reanchor (nodes of the last exploration route) does not know. The nearest valid lattice node
+        the drone sees in a straight line through known free voxels (of the 12 nearest); none: reanchor."""
+        if self.last_odom is None:
+            return
+        here = self.last_odom - self.origin
+        if np.linalg.norm(here - self.node) <= 1.0:
+            return
+        from node_manager3d import Lattice
+        lat = Lattice.get(self.map.map.shape, self.res, self.map.start)
+        cand = np.nonzero(lat.valid(self.map.cfree))[0]
+        if len(cand):
+            near = cand[np.argsort(np.linalg.norm(lat.pos[cand] - here, axis=1))[:12]]
+            blocked = segments_blocked(np.broadcast_to(here, (len(near), 3)), lat.pos[near], self.map.map == FREE3,
+                                       self.res, skip_end=True)
+            if not blocked.all():
+                q = lat.pos[near[np.argmax(~blocked)]].copy()
+                rospy.loginfo('[ari3d] home: drone at %s, %.1f m from its node %s: route from %s' % (
+                    np.round(self.last_odom, 2).tolist(), np.linalg.norm(here - self.node),
+                    np.round(self.node + self.origin, 2).tolist(), np.round(q + self.origin, 2).tolist()))
+                self.node = q
+                return
+        self.reanchor()
 
     def reanchor(self):
         """If the drone is not at the node it was sent to (the flight dropped a leg), decide from the node of the last
