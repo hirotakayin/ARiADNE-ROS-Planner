@@ -655,6 +655,7 @@ class Planner:
         _, _, _, _, current_edge, _ = obs
         with torch.no_grad():
             logp = self.net(*obs)
+        probe = self.probe_record(obs, logp) if self.snapshot_dir else None
         masked = self.mask_dropped(logp, p, current_edge)
         k = int(torch.argmax(logp, dim=1).item())
         pad_check = None
@@ -701,6 +702,12 @@ class Planner:
             rec['masked'] = masked
         self.decisions.append(rec)
         self.snapshot(p, ahead, goal=goal, route=[self.route_nodes[0]] + self.route_nodes[1:])
+        if probe is not None:  # the policy's exact input and output, for offline probes (probe_policy.py)
+            probe.update(k=k, i=rec['i'])
+            try:
+                torch.save(probe, os.path.join(self.snapshot_dir, 'decision_%03d_policy.pt' % rec['i']))
+            except Exception as e:  # debug output only
+                rospy.logwarn('[ari3d] policy probe save failed: %r' % (e,))
         self.publish_route(route)
         self.publish_columns()
         rospy.loginfo('[ari3d] decision %d%s: %s -> %s, route %.1f m%s, plan %.2f s, explored %s' % (
@@ -710,6 +717,20 @@ class Planner:
             '-' if explored is None else '%.1f %%' % explored))
         return {'done': False, 'from': rec['at'], 'route': route, 'target': rec['target'], 'fallback': used_fallback,
                 'plan_time': plan_time, 'route_m': length}
+
+    def probe_record(self, obs, logp):
+        """~snapshot_dir: the observation and log-probabilities of this decision (copies, before any masking), and for
+        every candidate column (current_edge order): its (x, y) relative to the start, its kept node (grid metres) and
+        the lattice route length to it. Node input columns: dx, dy, utility, guidepost, kept height - drone height,
+        gaps, free height (agent.get_observation, agent3d.extra_node_inputs)."""
+        ag = self.agent
+        nm = ag.node_manager
+        cand = [int(j) for j in ag.neighbor_indices]
+        keys = [ag.node_coords[j] for j in cand]
+        kept = [nm.nodes_dict.find(c.tolist()).data.kept for c in keys]
+        return dict(obs=[o.clone() if torch.is_tensor(o) else o for o in obs], logp=logp.clone(), cand=cand,
+                    cand_xy=np.array(keys, float), cand_kept=nm.lat.pos[kept].copy(),
+                    cand_route=nm.dist[kept].copy(), here=nm.lat.pos[nm.here].copy())
 
     def snapshot(self, p, ahead, goal=None, route=None):
         """~snapshot_dir: one npz per decision (grid metres; origin saved). Node state: 0 not valid, box holds a known
