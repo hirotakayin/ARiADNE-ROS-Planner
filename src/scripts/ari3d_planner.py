@@ -176,6 +176,8 @@ class Planner:
         self.stall_decisions = int(rospy.get_param('~stall_decisions', 0))
         self.stall_key, self.stall_count = None, 0
         self.min_range = float(rospy.get_param('~min_range', 0.3))
+        # route home when the start node itself is not reachable: to the reachable node nearest to it, at most this far
+        self.home_snap_m = float(rospy.get_param('~home_snap_m', 6.0))
         # speed-ups with the same result as training's full refresh and 360-node padding (checked offline:
         # identical cfree/frontier 313/313, same action 316/316); ~check_refresh also runs the full refresh at
         # every decision and counts the voxels where the two differ (should stay 0)
@@ -533,7 +535,16 @@ class Planner:
             self.agent.update_planning_state(self.map, self.map.local_xy(self.node))
         goal = nm.lat.index_of(self.map.start)
         if not np.isfinite(nm.dist[goal]):
-            return dict(ok=False, reason='the start node is not reachable on the lattice')
+            # a Rim start node is often never valid (right over the apron): end at the reachable lattice node nearest to
+            # it, within ~home_snap_m; the flight adds the last leg to home (dynamicExploration::externalHome)
+            reach = np.nonzero(np.isfinite(nm.dist))[0]
+            d = np.linalg.norm(nm.lat.pos[reach] - nm.lat.pos[goal], axis=1) if len(reach) else np.array([np.inf])
+            if d.min() > self.home_snap_m:
+                return dict(ok=False, reason='the start node is not reachable on the lattice and no reachable node is '
+                                             'within %.1f m of it' % self.home_snap_m)
+            rospy.loginfo('[ari3d] home: the start node is not reachable; ending at %s, %.1f m from it' % (
+                np.round(nm.lat.pos[reach[np.argmin(d)]] + self.origin, 2).tolist(), d.min()))
+            goal = int(reach[np.argmin(d)])
         path = [goal]
         while path[-1] != nm.here:
             path.append(int(nm.pred[path[-1]]))
