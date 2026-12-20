@@ -13,6 +13,12 @@
 	<arg name="spawn_z" default="0.1"/>
 	<arg name="checkpoint" default="$(env HOME)/rl/ari3d_checkpoints/stage1_25d/checkpoint.pth"/>
 	<arg name="leftover_m" default="20"/> <!-- LEFTOVER_M (parameter.py); 0 = off -->
+	<!-- detour_m (m): DETOUR_M of the training code (multi-floor runs: 4); 0 = off. Needs a training_dir that has the rule
+	     (large-scale-DRL-exploration 3d-learning 93cb87f or later; the planner refuses to start otherwise) -->
+	<arg name="detour_m" default="0"/>
+	<!-- boxed_turn: as training since 9fc3d4f, a node with no free lattice edge to another column gets a full turn there
+	     (answer "turn") before the decision; false = decide anyway -->
+	<arg name="boxed_turn" default="true"/>
 	<arg name="fallback" default="false"/> <!-- greedy first hop when the policy loops (as check_env3d.py's fallback option) -->
 	<arg name="max_decisions" default="300"/>
 	<arg name="speed" default="1.0"/> <!-- m/s along the route -->
@@ -60,6 +66,8 @@
 		<param name="course" value="$(arg course)"/>
 		<param name="checkpoint" value="$(arg checkpoint)"/>
 		<param name="leftover_m" value="$(arg leftover_m)"/>
+		<param name="detour_m" value="$(arg detour_m)"/>
+		<param name="boxed_turn" value="$(arg boxed_turn)"/>
 		<param name="fallback" value="$(arg fallback)"/>
 		<param name="max_decisions" value="$(arg max_decisions)"/>
 		<param name="run_dir" value="$(arg run_dir)"/>

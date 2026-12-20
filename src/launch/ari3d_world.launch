@@ -85,6 +85,12 @@
 	<!-- node_resolution (m): the lattice spacing in x and y. The policy was trained at 4.0; upstream ARiADNE deploys its
 	     4 m-trained 2D policy at 2.0 (its parameter.py) -->
 	<arg name="node_resolution" default="4.0"/>
+	<!-- detour_m (m): DETOUR_M of the training code (multi-floor runs: 4); 0 = off. Needs a training_dir that has the rule
+	     (large-scale-DRL-exploration 3d-learning 93cb87f or later; the planner refuses to start otherwise) -->
+	<arg name="detour_m" default="0"/>
+	<!-- boxed_turn: as training since 9fc3d4f, a node with no free lattice edge to another column gets a full turn there
+	     (answer "turn") before the decision; false = decide anyway -->
+	<arg name="boxed_turn" default="true"/>
 	<!-- pit_scorer.py next to the planner: truth npz, pit box, output CSV -->
 	<arg name="score" default="false"/>
 	<arg name="truth" default=""/>
@@ -155,6 +161,8 @@
 		<param name="clearance" value="$(arg clearance)"/>
 		<param name="clearance_unknown" value="$(arg clearance_unknown)"/>
 		<param name="node_resolution" value="$(arg node_resolution)"/>
+		<param name="detour_m" value="$(arg detour_m)"/>
+		<param name="boxed_turn" value="$(arg boxed_turn)"/>
 		<param if="$(eval arg('flight') == 'bspline' and arg('map_source') == 'service')" name="map_service" value="/dynamic_map/get_occupancy_box"/>
 	</node>
 	<node if="$(eval arg('flight') == 'mission')" pkg="rl_planner" type="ari3d_mission.py" name="ari3d_mission" output="screen">

@@ -22,6 +22,10 @@ It runs the training code itself (env3d.Map3D, node_manager3d, agent3d, model; ~
              Done when no column has utility, after ~max_decisions, or (~stall_decisions N > 0, not in training) when
              the total utility and the number of columns with utility have not changed for N decisions in a row: a
              small leftover the policy never clears (excavation1 at 2 m: 3.06 in one column for 90+ decisions).
+             ~detour_m (DETOUR_M, training 93cb87f; needs a ~training_dir that has it) charges the kept node of a column
+             1 utility per DETOUR_M metres of route beyond the column's cheapest node. Boxed in (~boxed_turn, training
+             9fc3d4f): if no free lattice edge leads from the drone's node to another column, the answer is a turn
+             ({"turn": true}) and the flight turns a full turn there and asks again; once per stop, as in training.
              Unlike training the map also grows between stops, since the lidar runs all the time. If the drone is
              not at that node (the flight dropped the leg), it decides from the nearest node of the last route, and a
              target whose route was dropped from that node is not chosen again from there.
@@ -70,6 +74,7 @@ def setup_training_code():
     os.environ['LEFTOVER_M'] = str(float(rospy.get_param('~leftover_m', 0.0)))
     os.environ['CLEARANCE_3D'] = str(int(rospy.get_param('~clearance', 1)))
     os.environ['NODE_RESOLUTION'] = str(float(rospy.get_param('~node_resolution', 4.0)))
+    os.environ['DETOUR_M'] = str(float(rospy.get_param('~detour_m', 0.0)))
     os.environ.setdefault('MPLBACKEND', 'Agg')
     sys.path[:0] = [training, voxel]
     return training
@@ -135,6 +140,11 @@ class Planner:
         from agent3d import Agent3D
         from model import PolicyNet, load_widened
         from voxel_world.fast import traverse
+        if float(os.environ['DETOUR_M']) > 0 and not hasattr(P, 'DETOUR_M'):
+            rospy.logfatal('[ari3d] ~detour_m %s: the training code in %s has no DETOUR_M rule (needs 93cb87f or later)'
+                           % (os.environ['DETOUR_M'], self.training_dir))
+            sys.exit(1)
+        self.detour_m = float(getattr(P, 'DETOUR_M', 0.0))
         torch.set_num_threads(int(rospy.get_param('~torch_threads', 2)))
         # ~utility_model heading: a lattice node's utility counts only the frontiers the tilted Mid-360 sees from it at
         # the heading it is reached with (face travel: the direction from the drone to the node), not training's
@@ -172,7 +182,11 @@ class Planner:
         self.snapshot_dir = expand(rospy.get_param('~snapshot_dir', '')) if rospy.get_param('~snapshot_dir', '') else ''
         if self.snapshot_dir:
             os.makedirs(self.snapshot_dir, exist_ok=True)
-        self.turns = []  # on-demand turns asked: {"i" (decisions so far), "at", "lower": triggering lower nodes}
+        self.turns = []  # turns asked: {"i" (decisions so far), "at", "lower": triggering lower nodes | "boxed": true}
+        # ~boxed_turn: training's turn at a boxed-in node (env3d_real.boxed_in, 9fc3d4f); without it a boxed-in drone
+        # gets a route to its own column (empty) and the flight gives up after its retries
+        self.boxed_turn = bool(rospy.get_param('~boxed_turn', True))
+        self.boxed_node = None  # the node a boxed-in turn was asked at, until the next route is answered
         self.stall_decisions = int(rospy.get_param('~stall_decisions', 0))
         self.stall_key, self.stall_count = None, 0
         self.min_range = float(rospy.get_param('~min_range', 0.3))
@@ -663,6 +677,18 @@ class Planner:
             self.started = time.time()
         p = self.node.copy()
         t_refresh, refresh_diff = self.prepare_node(p)
+        if self.boxed_turn:
+            from node_manager3d import Lattice
+            key = tuple(np.round(p, 2))
+            if self.boxed_node != key and boxed_in(Lattice.get(self.map.map.shape, self.res, self.map.start),
+                                                   self.map.cfree, p):
+                self.boxed_node = key  # once per stop: after the turn the decision goes ahead, boxed in or not
+                self.turns.append(dict(i=len(self.decisions), at=np.round(p + self.origin, 2).tolist(), boxed=True,
+                                       ahead=ahead, flown=round(self.flown, 1),
+                                       t=round(time.time() - self.started, 1)))
+                rospy.loginfo('[ari3d] boxed in at %s: no free lattice edge to another column, asking for a turn' % (
+                    np.round(p + self.origin, 2).tolist(),))
+                return {'done': False, 'turn': True, 'reason': 'boxed in: no free lattice edge to another column'}
         self.look(p, ahead)
         p = self.valid_node(p)
         ag = self.agent
@@ -720,6 +746,7 @@ class Planner:
         route = [(nm.lat.pos[j] + self.origin).tolist() for j in path[1:]]
         self.route_nodes = [p.copy()] + [nm.lat.pos[j].copy() for j in path[1:]]
         self.node = np.asarray(target, float).copy()
+        self.boxed_node = None
         plan_time = time.time() - tic
         rec = dict(i=len(self.decisions), t=round(time.time() - self.started, 2),
                    at=np.round(p + self.origin, 2).tolist(), target=np.round(target + self.origin, 2).tolist(),
@@ -902,7 +929,8 @@ class Planner:
                             origin=self.origin, res=self.res, start=self.map.start,
                             truth_cells=self.truth_idx if self.truth is not None else np.zeros((0, 3), int))
         json.dump(dict(name=self.name, why=why, done=self.done, reason=self.done_reason, checkpoint=self.checkpoint,
-                       training_dir=self.training_dir, leftover_m=P.LEFTOVER_M, fallback=self.fallback,
+                       training_dir=self.training_dir, leftover_m=P.LEFTOVER_M, detour_m=self.detour_m,
+                       boxed_turn=self.boxed_turn, fallback=self.fallback,
                        stall_decisions=self.stall_decisions, turn_on_demand=self.turn_on_demand, one_hop=self.one_hop, turns=self.turns,
                        local_refresh=self.local_refresh, trim_padding=self.trim_padding,
                        map_service=self.map_srv or None, clearance=P.CLEARANCE_3D, clearance_unknown=self.clearance_unknown, node_resolution=P.NODE_RESOLUTION,
@@ -910,6 +938,38 @@ class Planner:
                        seconds=round(time.time() - self.started, 1) if self.started else None,
                        decisions=self.decisions), open(f, 'w'), indent=1)
         rospy.loginfo('[ari3d] run record: %s' % f)
+
+
+def boxed_in(lat, cfree, p):
+    """Training's boxed-in test (env3d_real.RealEnv3D.boxed_in, 9fc3d4f): True when no valid node of another column is
+    joined by a free lattice edge to the drone's node or to the nodes of its own column it reaches that way, i.e. the
+    policy would have no neighbour. The drone's node is p's lattice node, or the nearest valid one if p's is not valid
+    (as valid_node; training re-anchors first). Nothing valid at all: False (the graph update refuses on its own)."""
+    valid = lat.valid(cfree)
+    here = int(lat.index_of(p))
+    if not valid[here]:
+        cand = np.nonzero(valid)[0]
+        if not len(cand):
+            return False
+        here = int(cand[np.argmin(np.linalg.norm(lat.pos[cand] - p, axis=1))])
+    a, b = lat.pairs[:, 0], lat.pairs[:, 1]
+    own, todo = {here}, [here]
+    while todo:
+        k = todo.pop()
+        at = np.nonzero((a == k) | (b == k))[0]
+        other = np.where(a[at] == k, b[at], a[at])
+        ok = valid[other]
+        at, other = at[ok], other[ok]
+        if not len(at):
+            continue
+        free = lat.segments_free(at, cfree)
+        if (free & (lat.col[other] != lat.col[here])).any():
+            return False
+        for o in other[free]:
+            if int(o) not in own:
+                own.add(int(o))
+                todo.append(int(o))
+    return True
 
 
 def in_lidar_fov(v, yaw, pitch, fov):

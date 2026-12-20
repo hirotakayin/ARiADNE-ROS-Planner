@@ -4,7 +4,8 @@
 (nose into the direction of travel, so the tilted Mid-360 looks ahead), and when the planner says exploration is done
 (or on /exploration/return_home, or after ~max_seconds) flies home and lands where it started: it finishes the route it
 is on, then takes the planner's shortest lattice route to the start node (/ari3d/home), or, when there is none,
-retraces its flown path. A drone held back from its setpoint for STUCK_S (pressed against a wall at a corner) backs
+retraces its flown path. An answer {"turn": true} (the planner is boxed in at the node) turns the drone a full
+turn there, in four quarter turns, and then asks again. A drone held back from its setpoint for STUCK_S (pressed against a wall at a corner) backs
 off to the last route node it passed and tries again; after STUCK_TRIES it lands where it is.
 
 Modelled on autonomous_flight's ariadne_mission.py (the 2D baseline): the same tracking-controller target, takeoff and
@@ -70,6 +71,8 @@ class Mission:
         self.last_vertex = None  # the last route node the setpoint passed
         self.blocked_since = None
         self.stuck_count = 0
+        self.turn_left = []  # yaw targets still to turn to at the node ("turn" answer)
+        self.turning = False
 
         self.target_pub = rospy.Publisher('/autonomous_flight/target_state', Target, queue_size=10)
         self.takeoff_pub = rospy.Publisher(rospy.get_param('~takeoff_topic', '/CERLAB/quadcopter/takeoff'), Empty,
@@ -179,6 +182,11 @@ class Mission:
         if a.get('done'):
             self.start_return('Planner finished (%s)' % a.get('reason', ''))
             return
+        if a.get('turn'):
+            self.event('Turn at the node (%s)' % a.get('reason', 'planner asked'))
+            self.turn_left = [wrap(self.yaw - k * math.pi / 2) for k in range(1, 5)]
+            self.turning = True
+            return
         self.route = [tuple(q) for q in a['route']]
         self.goal = tuple(a['target'])
         self.plan_pub.publish(String(json.dumps({'goal': self.goal, 'from': self.position, 'path_length': a['route_m'],
@@ -198,6 +206,7 @@ class Mission:
     def start_return(self, reason):
         """Finishes the route it is on (it ends at the node the planner routes home from) and asks for the way home."""
         self.event(reason + ': returning home')
+        self.turn_left, self.turning = [], False
         self.set_state('RETURNING')
         self.home_pending = True
 
@@ -345,6 +354,12 @@ class Mission:
                 self.face()
                 velocity = self.follow_route(self.speed, dt)
                 self.check_stuck()
+            elif self.turning:  # hover; send() turns the nose to each quarter in turn, then the planner is asked again
+                if abs(wrap(self.yaw_target - self.yaw)) < 1e-3:
+                    if self.turn_left:
+                        self.yaw_target = self.turn_left.pop(0)
+                    else:
+                        self.turning = False
             elif not self.pending and rospy.Time.now() >= self.retry_at and \
                     (self.goal is None or dist(self.position, self.goal) < ARRIVED):
                 self.ask()
